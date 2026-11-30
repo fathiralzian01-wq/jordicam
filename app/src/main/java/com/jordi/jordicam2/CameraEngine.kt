@@ -59,6 +59,9 @@ enum class Res(val label: String, val w: Int, val h: Int, val mbps: Int) {
     UHD("4K", 3840, 2160, 50)
 }
 
+private const val LIVE_PRE_US = 2_000_000L   // 2 detik sebelum jepret
+private const val LIVE_POST_MS = 2000L        // 2 detik sesudah jepret
+
 /** Satu jepretan Live Photo yang menunggu foto + klip videonya selesai. */
 private class LiveJob {
     var jpeg: ByteArray? = null
@@ -141,10 +144,13 @@ class CameraEngine(private val context: Context) {
     private var focusRegion: MeteringRectangle? = null
     private var focusToken = 0
     private var lastDebugMs = 0L
+    @Volatile private var lastAeState = -1
+    @Volatile private var torchOn = false
 
     /** Hanya dipakai untuk info debug (tekan lama di preview). */
     private val repeatCb = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
+            result.get(CaptureResult.CONTROL_AE_STATE)?.let { lastAeState = it }
             if (!debugOn) return
             val now = SystemClock.elapsedRealtime()
             if (now - lastDebugMs < 400) return
@@ -322,19 +328,41 @@ class CameraEngine(private val context: Context) {
     private fun nowUs() = SystemClock.elapsedRealtimeNanos() / 1000
 
     fun takePhoto() = handler.post {
-        val dev = device ?: return@post
-        val s = session ?: return@post
-        val ir = imageReader ?: return@post
+        if (device == null || session == null || imageReader == null) return@post
         val rec = liveRec
         if (rec != null && liveBusy) return@post
+        // Live Photo + flash: senter dinyalakan selama perekaman klip supaya video ikut terang
+        val torch = rec != null && hasFlash &&
+            (flash == FlashMode.ON || (flash == FlashMode.AUTO && lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED))
+        if (rec != null) liveBusy = true
+        if (torch) {
+            torchOn = true
+            startRepeating()
+            handler.postDelayed({ doStill(rec, true) }, 450) // beri waktu exposure menyesuaikan
+        } else {
+            doStill(rec, false)
+        }
+    }
+
+    private fun doStill(rec: LiveRecorder?, torch: Boolean) {
+        val dev = device
+        val s = session
+        val ir = imageReader
+        if (dev == null || s == null || ir == null) {
+            liveBusy = false
+            if (torchOn) { torchOn = false; startRepeating() }
+            return
+        }
         try {
             val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(ir.surface)
-            applyCommon(b, false)
-            when (flash) {
-                FlashMode.ON -> b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
-                FlashMode.AUTO -> b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
-                FlashMode.OFF -> b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            applyCommon(b, false, still = true)
+            if (!torch) {
+                when (flash) {
+                    FlashMode.ON -> b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                    FlashMode.AUTO -> b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+                    FlashMode.OFF -> b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                }
             }
             b.set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation) // layar dikunci portrait
             b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
@@ -342,15 +370,15 @@ class CameraEngine(private val context: Context) {
             if (rec != null) {
                 val job = LiveJob()
                 val shutterUs = nowUs()
-                liveBusy = true
                 synchronized(jobs) { jobs.add(job) }
                 s.capture(b.build(), null, handler)
-                handler.postDelayed({ finishLive(rec, job, shutterUs) }, 1500)
+                handler.postDelayed({ finishLive(rec, job, shutterUs) }, LIVE_POST_MS + 250)
             } else {
                 s.capture(b.build(), null, handler)
             }
         } catch (e: Exception) {
             liveBusy = false
+            if (torchOn) { torchOn = false; startRepeating() }
             Log.e(tag, "takePhoto", e)
         }
     }
@@ -417,6 +445,7 @@ class CameraEngine(private val context: Context) {
     }
 
     private fun closeCamera() {
+        torchOn = false
         if (recording) stopRecording(false)
         closeSession()
         releaseRecorder()
@@ -462,7 +491,11 @@ class CameraEngine(private val context: Context) {
 
     /** Rentang fps selebar mungkin (min 15) supaya exposure bisa lebih lama di tempat gelap. */
     private fun lowLightRange(f: Int): Range<Int>? =
-        aeRanges.filter { it.upper == f && it.lower >= (if (front) 10 else 15) }.minByOrNull { it.lower } ?: fpsRange(f)
+        aeRanges.filter { it.upper == f && it.lower >= (if (front) 8 else 15) }.minByOrNull { it.lower } ?: fpsRange(f)
+
+    /** Live Photo: minimal 24 fps supaya gerakannya mulus (tidak patah-patah). */
+    private fun liveRange(): Range<Int>? =
+        aeRanges.filter { it.upper == 30 && it.lower >= 24 }.minByOrNull { it.lower } ?: fpsRange(30)
 
     private fun previewRange(): Range<Int>? =
         aeRanges.filter { it.upper == 30 }.minByOrNull { it.lower }
@@ -568,9 +601,10 @@ class CameraEngine(private val context: Context) {
     }
 
     /** Kamera depan diberi bias +0,67 EV (tidak tampil di UI) karena sensornya kecil dan cenderung gelap. */
-    private fun baseBias(): Int = if (front && evStep > 0f) (0.67f / evStep).roundToInt() else 0
+    private fun baseBias(video: Boolean): Int =
+        if (front && evStep > 0f) ((if (video) 1.33f else 0.67f) / evStep).roundToInt() else 0
 
-    private fun applyCommon(b: CaptureRequest.Builder, video: Boolean) {
+    private fun applyCommon(b: CaptureRequest.Builder, video: Boolean, still: Boolean = false) {
         val c = chars
         // Auto fokus: pakai mode kontinu yang tersedia, kalau tidak ada pakai AUTO
         val modes = c?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
@@ -588,7 +622,7 @@ class CameraEngine(private val context: Context) {
         }
 
         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
-        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (ev + baseBias()).coerceIn(evMin, evMax))
+        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (ev + baseBias(video)).coerceIn(evMin, evMax))
         effects.getOrNull(styleIdx)?.let { b.set(CaptureRequest.CONTROL_EFFECT_MODE, it) }
         if (night && nightOk && !video) {
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
@@ -596,8 +630,14 @@ class CameraEngine(private val context: Context) {
         }
         b.set(
             CaptureRequest.FLASH_MODE,
-            if (video && flash == FlashMode.ON) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+            if ((video && flash == FlashMode.ON) || torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
         )
+
+        // Kurangi noise (bintik-bintik): kualitas tinggi untuk foto, dan untuk video selain 60 fps
+        val nrModes = c?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
+        val nr = if (still || (video && fps <= 30)) CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+        else CaptureRequest.NOISE_REDUCTION_MODE_FAST
+        if (nr in nrModes) b.set(CaptureRequest.NOISE_REDUCTION_MODE, nr)
     }
 
     private fun startRepeating() {
@@ -611,8 +651,16 @@ class CameraEngine(private val context: Context) {
             if (video) recorder?.surface?.let { b.addTarget(it) }
             else liveRec?.surface?.let { b.addTarget(it) }
             applyCommon(b, video)
-            val range = if (video) lowLightRange(fps) else previewRange()
+            val range = when {
+                video -> lowLightRange(fps)
+                liveRec != null -> liveRange()
+                else -> previewRange()
+            }
             range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            // flash AUTO: AE harus melaporkan "perlu flash" supaya Live Photo tahu kapan senter dinyalakan
+            if (!video && flash == FlashMode.AUTO && hasFlash) {
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+            }
             // Low Light Boost (Android 15+, hanya di perangkat yang mendukung; nilai 6)
             if (flash == FlashMode.OFF &&
                 chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)?.contains(6) == true
@@ -690,7 +738,7 @@ class CameraEngine(private val context: Context) {
         io.execute {
             val f = File(context.cacheDir, "live_${System.currentTimeMillis()}.mp4")
             val ts = try {
-                rec.buildClip(shutterUs, 1_500_000L, sensorOrientation, f)
+                rec.buildClip(shutterUs, LIVE_PRE_US, sensorOrientation, f)
             } catch (e: Exception) {
                 Log.e(tag, "buildClip", e); null
             }
@@ -702,6 +750,7 @@ class CameraEngine(private val context: Context) {
             if (ts == null) f.delete()
             tryFinish(job)
             liveBusy = false
+            handler.post { if (torchOn) { torchOn = false; startRepeating() } } // matikan senter
         }
     }
 
