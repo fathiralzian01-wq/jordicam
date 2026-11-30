@@ -39,7 +39,7 @@ class LiveRecorder(
     private var audioRec: AudioRecord? = null
     private var vThread: Thread? = null
     private var aThread: Thread? = null
-    private val keepUs = 6_000_000L
+    private val keepUs = 9_000_000L
 
     lateinit var surface: Surface
         private set
