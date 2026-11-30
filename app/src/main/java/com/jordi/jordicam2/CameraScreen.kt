@@ -10,7 +10,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
@@ -69,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +95,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -134,16 +137,39 @@ fun CameraScreen(engine: CameraEngine) {
         scope.launch { shutterFlash.snapTo(0.7f); shutterFlash.animateTo(0f, tween(220)) }
     }
 
-    // zoom halus: animasi eksponensial (seperti kamera iPhone) saat tombol preset ditekan
+    // Zoom halus: semua input (pinch / tombol) hanya mengubah TARGET. Nilai zoom sebenarnya
+    // mengejar target dengan peredam di ruang logaritmik, jadi gerakannya tidak patah-patah.
+    var zoomTarget by remember { mutableStateOf(1f) }
+
+    LaunchedEffect(Unit) {
+        var last = 0L
+        while (true) {
+            val now = withFrameNanos { it }
+            val dt = if (last == 0L) 0.016f else ((now - last) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+            last = now
+            val cur = engine.zoom
+            val tgt = zoomTarget.coerceIn(engine.zoomMin, engine.zoomMax)
+            if (abs(tgt - cur) > 0.002f) {
+                val a = 1f - exp(-dt / 0.14f)
+                engine.changeZoom(cur * (tgt / cur).toDouble().pow(a.toDouble()).toFloat())
+            }
+        }
+    }
+    LaunchedEffect(engine.front) { zoomTarget = 1f }
+
+    // tombol preset: animasi lambat di awal dan akhir, durasi mengikuti jarak zoom
     fun zoomTo(target: Float) {
         zoomJob[0]?.cancel()
-        val from = engine.zoom
-        if (abs(from - target) < 0.01f) return
+        val from = zoomTarget
+        val t = target.coerceIn(engine.zoomMin, engine.zoomMax)
+        if (abs(from - t) < 0.01f) return
+        val octaves = abs(ln(t / from)) / ln(2f)
+        val dur = (600 + 450 * octaves).toInt().coerceAtMost(1600)
         zoomJob[0] = scope.launch {
-            Animatable(0f).animateTo(1f, tween(420, easing = FastOutSlowInEasing)) {
-                engine.changeZoom(from * (target / from).toDouble().pow(value.toDouble()).toFloat())
+            Animatable(0f).animateTo(1f, tween(dur, easing = CubicBezierEasing(0.45f, 0f, 0.2f, 1f))) {
+                zoomTarget = from * (t / from).toDouble().pow(value.toDouble()).toFloat()
             }
-            engine.changeZoom(target)
+            zoomTarget = t
         }
     }
 
@@ -180,7 +206,9 @@ fun CameraScreen(engine: CameraEngine) {
                     .pointerInput(Unit) {
                         detectTransformGestures { _, _, z, _ ->
                             zoomJob[0]?.cancel()
-                            engine.changeZoom(engine.zoom * z)
+                            // pinch diredam (z^0.8) supaya tidak terlalu sensitif
+                            zoomTarget = (zoomTarget * z.toDouble().pow(0.8).toFloat())
+                                .coerceIn(engine.zoomMin, engine.zoomMax)
                         }
                     }
                     .pointerInput(Unit) { detectTapGestures { closeOverlays() } }
