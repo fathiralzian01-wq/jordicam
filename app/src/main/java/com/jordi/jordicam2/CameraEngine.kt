@@ -110,7 +110,7 @@ class CameraEngine(private val context: Context) {
     fun pause() { resumed = false; handler.post { closeCamera() } }
     fun release() { handler.post { closeCamera(); thread.quitSafely() }; io.shutdown() }
 
-    fun setMode(m: CamMode) {
+    fun changeMode(m: CamMode) {
         if (recording || m == mode) return
         mode = m
         handler.post { startSession() }
@@ -135,19 +135,19 @@ class CameraEngine(private val context: Context) {
         handler.post { startRepeating() }
     }
 
-    fun setZoom(z: Float) {
+    fun changeZoom(z: Float) {
         zoom = z.coerceIn(zoomMin, zoomMax)
         handler.post { startRepeating() }
     }
 
-    fun setRes(r: Res) {
+    fun changeRes(r: Res) {
         if (recording || caps.none { it.first == r }) return
         res = r
         if ((r to fps) !in caps) fps = 30
         handler.post { if (mode == CamMode.VIDEO) startSession() }
     }
 
-    fun setFps(f: Int) {
+    fun changeFps(f: Int) {
         if (recording || (res to f) !in caps) return
         fps = f
         handler.post { if (mode == CamMode.VIDEO) startSession() }

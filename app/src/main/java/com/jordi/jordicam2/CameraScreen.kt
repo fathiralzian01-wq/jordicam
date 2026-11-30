@@ -123,7 +123,7 @@ fun CameraScreen(engine: CameraEngine) {
             },
             update = { applyTransform(it, engine.previewW, engine.previewH, engine.front) },
             modifier = previewMod.pointerInput(Unit) {
-                detectTransformGestures { _, _, z, _ -> engine.setZoom(engine.zoom * z) }
+                detectTransformGestures { _, _, z, _ -> engine.changeZoom(engine.zoom * z) }
             }
         )
 
@@ -176,12 +176,12 @@ fun CameraScreen(engine: CameraEngine) {
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Res.values().forEach { r ->
-                        Chip(r.label, r == engine.res, engine.caps.any { it.first == r }) { engine.setRes(r) }
+                        Chip(r.label, r == engine.res, engine.caps.any { it.first == r }) { engine.changeRes(r) }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(30, 60).forEach { f ->
-                        Chip("$f fps", f == engine.fps, (engine.res to f) in engine.caps) { engine.setFps(f) }
+                        Chip("$f fps", f == engine.fps, (engine.res to f) in engine.caps) { engine.changeFps(f) }
                     }
                 }
             }
@@ -270,7 +270,7 @@ private fun ZoomBar(engine: CameraEngine) {
             Box(
                 Modifier.size(38.dp).clip(CircleShape)
                     .background(if (sel) Color.Black.copy(alpha = 0.45f) else Color.Transparent)
-                    .clickable { engine.setZoom(p) },
+                    .clickable { engine.changeZoom(p) },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -289,8 +289,8 @@ private fun ModeSelector(engine: CameraEngine) {
             var acc = 0f
             detectHorizontalDragGestures(onDragEnd = { acc = 0f }) { _, d ->
                 acc += d
-                if (acc < -50f) { engine.setMode(CamMode.PHOTO); acc = 0f }
-                else if (acc > 50f) { engine.setMode(CamMode.VIDEO); acc = 0f }
+                if (acc < -50f) { engine.changeMode(CamMode.PHOTO); acc = 0f }
+                else if (acc > 50f) { engine.changeMode(CamMode.VIDEO); acc = 0f }
             }
         },
         horizontalArrangement = Arrangement.spacedBy(20.dp)
@@ -302,7 +302,7 @@ private fun ModeSelector(engine: CameraEngine) {
                 fontSize = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
                 modifier = Modifier.clickable(
                     interactionSource = remember { MutableInteractionSource() }, indication = null
-                ) { engine.setMode(m) }.padding(8.dp)
+                ) { engine.changeMode(m) }.padding(8.dp)
             )
         }
     }
