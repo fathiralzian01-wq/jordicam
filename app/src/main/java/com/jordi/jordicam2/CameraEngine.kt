@@ -17,6 +17,7 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.ImageReader
+import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaRecorder
@@ -40,6 +41,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 enum class CamMode { VIDEO, PHOTO }
@@ -52,9 +54,18 @@ enum class Res(val label: String, val w: Int, val h: Int, val mbps: Int) {
     UHD("4K", 3840, 2160, 50)
 }
 
+/** Satu jepretan Live Photo yang menunggu foto + klip videonya selesai. */
+private class LiveJob {
+    var jpeg: ByteArray? = null
+    var video: File? = null
+    var tsUs = 0L
+    var videoDone = false
+    var finished = false
+}
+
 /**
  * Mesin kamera berbasis Camera2 + MediaRecorder.
- * Dipakai Camera2 (bukan CameraX) supaya resolusi 2K dan fps 60 bisa dipilih bebas,
+ * Camera2 dipakai (bukan CameraX) supaya resolusi 2K dan fps 60 bisa dipilih bebas,
  * dan hanya ditampilkan kalau perangkat benar-benar mendukungnya.
  */
 class CameraEngine(private val context: Context) {
@@ -85,6 +96,21 @@ class CameraEngine(private val context: Context) {
     var lastUri: Uri? = null
     var lastMime: String = "image/jpeg"
 
+    // pengaturan foto (nilai default = tidak kuning di UI)
+    var live by mutableStateOf(false)
+    var timer by mutableStateOf(0)
+    var aspect169 by mutableStateOf(false)
+    var ev by mutableStateOf(0)
+    var evMin by mutableStateOf(0)
+    var evMax by mutableStateOf(0)
+    var evStep by mutableStateOf(0f)
+    var effects by mutableStateOf(listOf(CaptureRequest.CONTROL_EFFECT_MODE_OFF))
+    var styleIdx by mutableStateOf(0)
+    var night by mutableStateOf(false)
+    var nightOk by mutableStateOf(false)
+    var heic by mutableStateOf(false)
+    var heicOk by mutableStateOf(false)
+
     // ---------- Internal ----------
     private var texture: SurfaceTexture? = null
     private var resumed = false
@@ -93,11 +119,16 @@ class CameraEngine(private val context: Context) {
     private var chars: CameraCharacteristics? = null
     private var previewSurface: Surface? = null
     private var imageReader: ImageReader? = null
+    private var imageFmt = ImageFormat.JPEG
     private var recorder: MediaRecorder? = null
     private var tempFile: File? = null
     private var sensorOrientation = 90
     private var aeRanges: Array<Range<Int>> = emptyArray()
     private var gen = 0
+    private var liveRec: LiveRecorder? = null
+    @Volatile private var liveBusy = false
+    private val jobs = ArrayList<LiveJob>()
+    private val repeatFlag = AtomicBoolean(false)
 
     // ================= API publik =================
 
@@ -109,6 +140,15 @@ class CameraEngine(private val context: Context) {
     fun resume() { resumed = true; handler.post { openCamera() } }
     fun pause() { resumed = false; handler.post { closeCamera() } }
     fun release() { handler.post { closeCamera(); thread.quitSafely() }; io.shutdown() }
+
+    /** Banyak perubahan (zoom geser, dll.) digabung jadi satu update supaya tetap mulus. */
+    private fun requestRepeat() {
+        if (repeatFlag.compareAndSet(false, true)) {
+            handler.post { repeatFlag.set(false); startRepeating() }
+        }
+    }
+
+    private fun restartPhotoSession() = handler.post { if (mode == CamMode.PHOTO) startSession() }
 
     fun changeMode(m: CamMode) {
         if (recording || m == mode) return
@@ -132,12 +172,12 @@ class CameraEngine(private val context: Context) {
             FlashMode.AUTO -> FlashMode.ON
             FlashMode.ON -> FlashMode.OFF
         }
-        handler.post { startRepeating() }
+        requestRepeat()
     }
 
     fun changeZoom(z: Float) {
         zoom = z.coerceIn(zoomMin, zoomMax)
-        handler.post { startRepeating() }
+        requestRepeat()
     }
 
     fun changeRes(r: Res) {
@@ -153,12 +193,47 @@ class CameraEngine(private val context: Context) {
         handler.post { if (mode == CamMode.VIDEO) startSession() }
     }
 
+    fun toggleLive() {
+        live = !live
+        if (live) heic = false
+        restartPhotoSession()
+    }
+
+    fun toggleAspect() { aspect169 = !aspect169; restartPhotoSession() }
+
+    fun toggleFormat() {
+        if (!heicOk) return
+        heic = !heic
+        if (heic) live = false
+        restartPhotoSession()
+    }
+
+    fun cycleTimer() { timer = when (timer) { 0 -> 3; 3 -> 10; else -> 0 } }
+
+    fun changeEv(i: Int) { ev = i.coerceIn(evMin, evMax); requestRepeat() }
+
+    fun cycleStyle() {
+        if (effects.size < 2) return
+        styleIdx = (styleIdx + 1) % effects.size
+        requestRepeat()
+    }
+
+    fun toggleNight() {
+        if (!nightOk) return
+        night = !night
+        requestRepeat()
+    }
+
     fun toggleRecord() = handler.post { if (recording) stopRecording(true) else startRecording() }
+
+    private fun nowUs() = SystemClock.elapsedRealtimeNanos() / 1000
 
     fun takePhoto() = handler.post {
         val dev = device ?: return@post
         val s = session ?: return@post
         val ir = imageReader ?: return@post
+        val rec = liveRec
+        if (rec != null && liveBusy) return@post
         try {
             val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(ir.surface)
@@ -170,8 +245,19 @@ class CameraEngine(private val context: Context) {
             }
             b.set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation) // layar dikunci portrait
             b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-            s.capture(b.build(), null, handler)
+
+            if (rec != null) {
+                val job = LiveJob()
+                val shutterUs = nowUs()
+                liveBusy = true
+                synchronized(jobs) { jobs.add(job) }
+                s.capture(b.build(), null, handler)
+                handler.postDelayed({ finishLive(rec, job, shutterUs) }, 1500)
+            } else {
+                s.capture(b.build(), null, handler)
+            }
         } catch (e: Exception) {
+            liveBusy = false
             Log.e(tag, "takePhoto", e)
         }
     }
@@ -196,6 +282,24 @@ class CameraEngine(private val context: Context) {
         zoomMax = minOf(zr?.upper ?: 1f, 10f)
         zoom = zoom.coerceIn(zoomMin, zoomMax)
         aeRanges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+
+        // kemampuan pengaturan foto
+        val evr = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        evMin = evr?.lower ?: 0
+        evMax = evr?.upper ?: 0
+        evStep = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+        ev = ev.coerceIn(evMin, evMax)
+        val avail = c.get(CameraCharacteristics.CONTROL_AVAILABLE_EFFECTS) ?: IntArray(0)
+        effects = listOf(CaptureRequest.CONTROL_EFFECT_MODE_OFF) +
+            listOf(CaptureRequest.CONTROL_EFFECT_MODE_MONO, CaptureRequest.CONTROL_EFFECT_MODE_SEPIA)
+                .filter { it in avail }
+        styleIdx = styleIdx.coerceIn(0, effects.size - 1)
+        nightOk = c.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+            ?.contains(CaptureRequest.CONTROL_SCENE_MODE_NIGHT) == true
+        if (!nightOk) night = false
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        heicOk = map?.getOutputSizes(ImageFormat.HEIC)?.isNotEmpty() == true
+        if (!heicOk) heic = false
         computeCaps(c)
 
         try {
@@ -227,6 +331,7 @@ class CameraEngine(private val context: Context) {
         gen++
         try { session?.close() } catch (_: Exception) {}
         session = null
+        liveRec?.stop(); liveRec = null
         previewSurface?.release(); previewSurface = null
         imageReader?.close(); imageReader = null
     }
@@ -272,12 +377,13 @@ class CameraEngine(private val context: Context) {
 
     // ================= Session =================
 
-    private fun pickPreview(map: StreamConfigurationMap, ratio: Float, maxW: Int): Size {
-        val all = map.getOutputSizes(SurfaceTexture::class.java)
-        return all.filter { abs(it.width.toFloat() / it.height - ratio) < 0.02f && it.width <= maxW }
+    private fun pickSize(all: Array<Size>, ratio: Float, maxW: Int): Size =
+        all.filter { abs(it.width.toFloat() / it.height - ratio) < 0.02f && it.width <= maxW }
             .maxByOrNull { it.width * it.height }
             ?: all.minByOrNull { it.width * it.height }!!
-    }
+
+    private fun pickPreview(map: StreamConfigurationMap, ratio: Float, maxW: Int): Size =
+        pickSize(map.getOutputSizes(SurfaceTexture::class.java), ratio, maxW)
 
     private fun startSession() {
         val dev = device ?: return
@@ -288,20 +394,41 @@ class CameraEngine(private val context: Context) {
         val myGen = gen
 
         val pSize: Size
+        var liveSurface: Surface? = null
         if (mode == CamMode.VIDEO) {
             pSize = pickPreview(map, 16f / 9f, 1920)
             try { prepareRecorder() } catch (e: Exception) {
                 Log.e(tag, "prepareRecorder gagal", e); releaseRecorder(); return
             }
         } else {
-            val jpeg = map.getOutputSizes(ImageFormat.JPEG)
-                .filter { abs(it.width.toFloat() / it.height - 4f / 3f) < 0.02f }
+            val ratio = if (aspect169) 16f / 9f else 4f / 3f
+            imageFmt = if (heic && heicOk) ImageFormat.HEIC else ImageFormat.JPEG
+            val stills = map.getOutputSizes(imageFmt)
+            val pick = stills.filter { abs(it.width.toFloat() / it.height - ratio) < 0.02f }
                 .maxByOrNull { it.width.toLong() * it.height }
-                ?: map.getOutputSizes(ImageFormat.JPEG).maxByOrNull { it.width.toLong() * it.height }!!
-            imageReader = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 2).apply {
+                ?: stills.maxByOrNull { it.width.toLong() * it.height }!!
+            imageReader = ImageReader.newInstance(pick.width, pick.height, imageFmt, 2).apply {
                 setOnImageAvailableListener({ saveImage(it) }, handler)
             }
-            pSize = pickPreview(map, 4f / 3f, 1440)
+            pSize = pickPreview(map, ratio, if (aspect169) 1920 else 1440)
+
+            if (live && imageFmt == ImageFormat.JPEG) {
+                try {
+                    val codecSizes = map.getOutputSizes(MediaCodec::class.java) ?: map.getOutputSizes(SurfaceTexture::class.java)
+                    val ls = pickSize(codecSizes, ratio, 1440)
+                    val audio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    val realtime = c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                        CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+                    val rec = LiveRecorder(ls.width, ls.height, audio, realtime)
+                    rec.start()
+                    liveRec = rec
+                    liveSurface = rec.surface
+                } catch (e: Exception) {
+                    Log.e(tag, "Live recorder gagal", e)
+                    liveRec?.stop(); liveRec = null
+                    live = false
+                }
+            }
         }
 
         st.setDefaultBufferSize(pSize.width, pSize.height)
@@ -309,10 +436,10 @@ class CameraEngine(private val context: Context) {
         val ps = Surface(st)
         previewSurface = ps
 
-        val outs = listOf(
-            OutputConfiguration(ps),
-            OutputConfiguration(if (mode == CamMode.VIDEO) recorder!!.surface else imageReader!!.surface)
-        )
+        val outs = ArrayList<OutputConfiguration>()
+        outs += OutputConfiguration(ps)
+        outs += OutputConfiguration(if (mode == CamMode.VIDEO) recorder!!.surface else imageReader!!.surface)
+        liveSurface?.let { outs += OutputConfiguration(it) }
         try {
             dev.createCaptureSession(SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR, outs, executor,
@@ -323,7 +450,11 @@ class CameraEngine(private val context: Context) {
                         startRepeating()
                     }
                     override fun onConfigureFailed(s: CameraCaptureSession) {
-                        Log.e(tag, "Konfigurasi session gagal (kombinasi resolusi/fps tidak didukung?)")
+                        Log.e(tag, "Konfigurasi session gagal")
+                        if (myGen == gen && mode == CamMode.PHOTO && liveRec != null) {
+                            live = false   // perangkat tidak mendukung 3 stream sekaligus
+                            startSession()
+                        }
                     }
                 }
             ))
@@ -339,6 +470,12 @@ class CameraEngine(private val context: Context) {
             b.set(CaptureRequest.CONTROL_AF_MODE, want)
         }
         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
+        effects.getOrNull(styleIdx)?.let { b.set(CaptureRequest.CONTROL_EFFECT_MODE, it) }
+        if (night && nightOk && !video) {
+            b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
+            b.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_NIGHT)
+        }
         b.set(
             CaptureRequest.FLASH_MODE,
             if (video && flash == FlashMode.ON) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
@@ -354,6 +491,7 @@ class CameraEngine(private val context: Context) {
             val b = dev.createCaptureRequest(if (video) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(ps)
             if (video) recorder?.surface?.let { b.addTarget(it) }
+            else liveRec?.surface?.let { b.addTarget(it) }
             applyCommon(b, video)
             if (video) fpsRange(fps)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
             s.setRepeatingRequest(b.build(), null, handler)
@@ -421,34 +559,90 @@ class CameraEngine(private val context: Context) {
         if (restart) startSession()
     }
 
+    // ================= Live Photo =================
+
+    private fun finishLive(rec: LiveRecorder, job: LiveJob, shutterUs: Long) {
+        io.execute {
+            val f = File(context.cacheDir, "live_${System.currentTimeMillis()}.mp4")
+            val ts = try {
+                rec.buildClip(shutterUs, 1_500_000L, sensorOrientation, f)
+            } catch (e: Exception) {
+                Log.e(tag, "buildClip", e); null
+            }
+            synchronized(job) {
+                job.video = if (ts != null) f else null
+                job.tsUs = ts ?: 0L
+                job.videoDone = true
+            }
+            if (ts == null) f.delete()
+            tryFinish(job)
+            liveBusy = false
+        }
+    }
+
+    private fun tryFinish(job: LiveJob) {
+        val go = synchronized(job) {
+            if (!job.finished && job.jpeg != null && job.videoDone) { job.finished = true; true } else false
+        }
+        if (!go) return
+        io.execute {
+            val jpeg = job.jpeg ?: return@execute
+            val v = job.video
+            if (v != null) {
+                try {
+                    val bytes = MotionPhoto.build(jpeg, v.readBytes(), job.tsUs)
+                    saveBytes(bytes, "image/jpeg", "${stamp()}_MP.jpg")
+                } catch (e: Exception) {
+                    Log.e(tag, "motion photo", e)
+                    saveBytes(jpeg, "image/jpeg", "${stamp()}.jpg")
+                }
+                v.delete()
+            } else {
+                saveBytes(jpeg, "image/jpeg", "${stamp()}.jpg")
+            }
+        }
+    }
+
     // ================= Simpan ke galeri =================
 
-    private fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    private fun stamp() = "JC_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     private fun saveImage(reader: ImageReader) {
         val image = try { reader.acquireNextImage() } catch (_: Exception) { return }
         val buf = image.planes[0].buffer
         val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
         image.close()
-        io.execute {
-            val cv = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, "JC_${stamp()}.jpg")
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/JordiCam")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
+        val isHeic = imageFmt == ImageFormat.HEIC
+        val job = if (isHeic) null else synchronized(jobs) { if (jobs.isEmpty()) null else jobs.removeAt(0) }
+        if (job != null) {
+            synchronized(job) { job.jpeg = bytes }
+            tryFinish(job)
+        } else {
+            io.execute {
+                if (isHeic) saveBytes(bytes, "image/heic", "${stamp()}.heic")
+                else saveBytes(bytes, "image/jpeg", "${stamp()}.jpg")
             }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return@execute
-            resolver.openOutputStream(uri)?.use { it.write(bytes) }
-            cv.clear(); cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, cv, null, null)
-            publish(uri, "image/jpeg")
         }
+    }
+
+    private fun saveBytes(bytes: ByteArray, mime: String, name: String) {
+        val cv = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/JordiCam")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return
+        resolver.openOutputStream(uri)?.use { it.write(bytes) }
+        cv.clear(); cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        resolver.update(uri, cv, null, null)
+        publish(uri, mime)
     }
 
     private fun saveVideo(f: File) {
         val cv = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "JC_${stamp()}.mp4")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "${stamp()}.mp4")
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/JordiCam")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
