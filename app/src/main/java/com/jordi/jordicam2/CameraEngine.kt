@@ -1,0 +1,472 @@
+package com.jordi.jordicam2
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.StreamConfigurationMap
+import android.media.ImageReader
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.media.MediaRecorder
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Log
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import kotlin.math.abs
+
+enum class CamMode { VIDEO, PHOTO }
+enum class FlashMode { OFF, AUTO, ON }
+
+/** Pilihan resolusi video. mbps = bitrate dasar di 30 fps (dikali 1.5 untuk 60 fps). */
+enum class Res(val label: String, val w: Int, val h: Int, val mbps: Int) {
+    FHD("1080p", 1920, 1080, 16),
+    QHD("2K", 2560, 1440, 28),
+    UHD("4K", 3840, 2160, 50)
+}
+
+/**
+ * Mesin kamera berbasis Camera2 + MediaRecorder.
+ * Dipakai Camera2 (bukan CameraX) supaya resolusi 2K dan fps 60 bisa dipilih bebas,
+ * dan hanya ditampilkan kalau perangkat benar-benar mendukungnya.
+ */
+class CameraEngine(private val context: Context) {
+
+    private val tag = "CameraEngine"
+    private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val thread = HandlerThread("camera").apply { start() }
+    private val handler = Handler(thread.looper)
+    private val executor = Executor { handler.post(it) }
+    private val io = Executors.newSingleThreadExecutor()
+
+    // ---------- State untuk UI (baca saja dari UI) ----------
+    var mode by mutableStateOf(CamMode.PHOTO)
+    var front by mutableStateOf(false)
+    var flash by mutableStateOf(FlashMode.OFF)
+    var hasFlash by mutableStateOf(false)
+    var res by mutableStateOf(Res.FHD)
+    var fps by mutableStateOf(30)
+    var caps by mutableStateOf<Set<Pair<Res, Int>>>(emptySet())
+    var zoom by mutableStateOf(1f)
+    var zoomMin by mutableStateOf(1f)
+    var zoomMax by mutableStateOf(1f)
+    var recording by mutableStateOf(false)
+    var recStartMs by mutableStateOf(0L)
+    var thumb by mutableStateOf<Bitmap?>(null)
+    var previewW by mutableStateOf(4)
+    var previewH by mutableStateOf(3)
+    var lastUri: Uri? = null
+    var lastMime: String = "image/jpeg"
+
+    // ---------- Internal ----------
+    private var texture: SurfaceTexture? = null
+    private var resumed = false
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var chars: CameraCharacteristics? = null
+    private var previewSurface: Surface? = null
+    private var imageReader: ImageReader? = null
+    private var recorder: MediaRecorder? = null
+    private var tempFile: File? = null
+    private var sensorOrientation = 90
+    private var aeRanges: Array<Range<Int>> = emptyArray()
+    private var gen = 0
+
+    // ================= API publik =================
+
+    fun setTexture(st: SurfaceTexture?) {
+        texture = st
+        handler.post { if (st != null) openCamera() else closeCamera() }
+    }
+
+    fun resume() { resumed = true; handler.post { openCamera() } }
+    fun pause() { resumed = false; handler.post { closeCamera() } }
+    fun release() { handler.post { closeCamera(); thread.quitSafely() }; io.shutdown() }
+
+    fun setMode(m: CamMode) {
+        if (recording || m == mode) return
+        mode = m
+        handler.post { startSession() }
+    }
+
+    fun flip() {
+        if (recording) return
+        front = !front
+        zoom = 1f
+        handler.post { closeCamera(); openCamera() }
+    }
+
+    fun cycleFlash() {
+        if (!hasFlash) return
+        flash = if (mode == CamMode.VIDEO) {
+            if (flash == FlashMode.ON) FlashMode.OFF else FlashMode.ON
+        } else when (flash) {
+            FlashMode.OFF -> FlashMode.AUTO
+            FlashMode.AUTO -> FlashMode.ON
+            FlashMode.ON -> FlashMode.OFF
+        }
+        handler.post { startRepeating() }
+    }
+
+    fun setZoom(z: Float) {
+        zoom = z.coerceIn(zoomMin, zoomMax)
+        handler.post { startRepeating() }
+    }
+
+    fun setRes(r: Res) {
+        if (recording || caps.none { it.first == r }) return
+        res = r
+        if ((r to fps) !in caps) fps = 30
+        handler.post { if (mode == CamMode.VIDEO) startSession() }
+    }
+
+    fun setFps(f: Int) {
+        if (recording || (res to f) !in caps) return
+        fps = f
+        handler.post { if (mode == CamMode.VIDEO) startSession() }
+    }
+
+    fun toggleRecord() = handler.post { if (recording) stopRecording(true) else startRecording() }
+
+    fun takePhoto() = handler.post {
+        val dev = device ?: return@post
+        val s = session ?: return@post
+        val ir = imageReader ?: return@post
+        try {
+            val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            b.addTarget(ir.surface)
+            applyCommon(b, false)
+            when (flash) {
+                FlashMode.ON -> b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                FlashMode.AUTO -> b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+                FlashMode.OFF -> b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            }
+            b.set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation) // layar dikunci portrait
+            b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+            s.capture(b.build(), null, handler)
+        } catch (e: Exception) {
+            Log.e(tag, "takePhoto", e)
+        }
+    }
+
+    // ================= Buka / tutup kamera =================
+
+    @SuppressLint("MissingPermission")
+    private fun openCamera() {
+        if (!resumed || device != null || texture == null) return
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        val wanted = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+        val id = manager.cameraIdList.firstOrNull {
+            manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == wanted
+        } ?: return
+        val c = manager.getCameraCharacteristics(id)
+        chars = c
+        sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        hasFlash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        if (!hasFlash) flash = FlashMode.OFF
+        val zr = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        zoomMin = zr?.lower ?: 1f
+        zoomMax = minOf(zr?.upper ?: 1f, 10f)
+        zoom = zoom.coerceIn(zoomMin, zoomMax)
+        aeRanges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+        computeCaps(c)
+
+        try {
+            manager.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) {
+                    if (!resumed) { d.close(); return }
+                    device = d
+                    startSession()
+                }
+                override fun onDisconnected(d: CameraDevice) { d.close(); device = null }
+                override fun onError(d: CameraDevice, error: Int) {
+                    Log.e(tag, "camera error $error"); d.close(); device = null
+                }
+            }, handler)
+        } catch (e: Exception) {
+            Log.e(tag, "openCamera", e)
+        }
+    }
+
+    private fun closeCamera() {
+        if (recording) stopRecording(false)
+        closeSession()
+        releaseRecorder()
+        tempFile?.delete(); tempFile = null
+        device?.close(); device = null
+    }
+
+    private fun closeSession() {
+        gen++
+        try { session?.close() } catch (_: Exception) {}
+        session = null
+        previewSurface?.release(); previewSurface = null
+        imageReader?.close(); imageReader = null
+    }
+
+    // ================= Kemampuan perangkat =================
+
+    private fun computeCaps(c: CameraCharacteristics) {
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+        val sizes = map.getOutputSizes(MediaRecorder::class.java) ?: return
+        val out = mutableSetOf<Pair<Res, Int>>()
+        for (r in Res.values()) {
+            val size = sizes.firstOrNull { it.width == r.w && it.height == r.h } ?: continue
+            for (f in listOf(30, 60)) {
+                if (fpsRange(f) == null) continue
+                val minDur = map.getOutputMinFrameDuration(MediaRecorder::class.java, size)
+                if (minDur > 0 && minDur > 1_000_000_000L / f * 102 / 100) continue
+                if (pickCodec(r, f) == null) continue
+                out += (r to f)
+            }
+        }
+        caps = out
+        if (out.isNotEmpty() && (res to fps) !in out) {
+            val fallback = if ((Res.FHD to 30) in out) (Res.FHD to 30) else out.first()
+            res = fallback.first; fps = fallback.second
+        }
+    }
+
+    private fun fpsRange(f: Int): Range<Int>? =
+        aeRanges.firstOrNull { it.lower == f && it.upper == f }
+            ?: aeRanges.filter { it.upper == f }.minByOrNull { it.lower }
+
+    private fun pickCodec(r: Res, f: Int): String? {
+        val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        for (mime in listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)) {
+            for (info in infos) {
+                if (!info.isEncoder || mime !in info.supportedTypes) continue
+                val vc = try { info.getCapabilitiesForType(mime).videoCapabilities } catch (_: Exception) { null } ?: continue
+                if (vc.areSizeAndRateSupported(r.w, r.h, f.toDouble())) return mime
+            }
+        }
+        return null
+    }
+
+    // ================= Session =================
+
+    private fun pickPreview(map: StreamConfigurationMap, ratio: Float, maxW: Int): Size {
+        val all = map.getOutputSizes(SurfaceTexture::class.java)
+        return all.filter { abs(it.width.toFloat() / it.height - ratio) < 0.02f && it.width <= maxW }
+            .maxByOrNull { it.width * it.height }
+            ?: all.minByOrNull { it.width * it.height }!!
+    }
+
+    private fun startSession() {
+        val dev = device ?: return
+        val st = texture ?: return
+        val c = chars ?: return
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+        closeSession()
+        val myGen = gen
+
+        val pSize: Size
+        if (mode == CamMode.VIDEO) {
+            pSize = pickPreview(map, 16f / 9f, 1920)
+            try { prepareRecorder() } catch (e: Exception) {
+                Log.e(tag, "prepareRecorder gagal", e); releaseRecorder(); return
+            }
+        } else {
+            val jpeg = map.getOutputSizes(ImageFormat.JPEG)
+                .filter { abs(it.width.toFloat() / it.height - 4f / 3f) < 0.02f }
+                .maxByOrNull { it.width.toLong() * it.height }
+                ?: map.getOutputSizes(ImageFormat.JPEG).maxByOrNull { it.width.toLong() * it.height }!!
+            imageReader = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 2).apply {
+                setOnImageAvailableListener({ saveImage(it) }, handler)
+            }
+            pSize = pickPreview(map, 4f / 3f, 1440)
+        }
+
+        st.setDefaultBufferSize(pSize.width, pSize.height)
+        previewW = pSize.width; previewH = pSize.height
+        val ps = Surface(st)
+        previewSurface = ps
+
+        val outs = listOf(
+            OutputConfiguration(ps),
+            OutputConfiguration(if (mode == CamMode.VIDEO) recorder!!.surface else imageReader!!.surface)
+        )
+        try {
+            dev.createCaptureSession(SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR, outs, executor,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        if (myGen != gen) { s.close(); return }
+                        session = s
+                        startRepeating()
+                    }
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        Log.e(tag, "Konfigurasi session gagal (kombinasi resolusi/fps tidak didukung?)")
+                    }
+                }
+            ))
+        } catch (e: Exception) {
+            Log.e(tag, "createCaptureSession", e)
+        }
+    }
+
+    private fun applyCommon(b: CaptureRequest.Builder, video: Boolean) {
+        val want = if (video) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+        else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        if (chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(want) == true) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, want)
+        }
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+        b.set(
+            CaptureRequest.FLASH_MODE,
+            if (video && flash == FlashMode.ON) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+        )
+    }
+
+    private fun startRepeating() {
+        val dev = device ?: return
+        val s = session ?: return
+        val ps = previewSurface ?: return
+        try {
+            val video = mode == CamMode.VIDEO
+            val b = dev.createCaptureRequest(if (video) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
+            b.addTarget(ps)
+            if (video) recorder?.surface?.let { b.addTarget(it) }
+            applyCommon(b, video)
+            if (video) fpsRange(fps)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            s.setRepeatingRequest(b.build(), null, handler)
+        } catch (e: Exception) {
+            Log.e(tag, "startRepeating", e)
+        }
+    }
+
+    // ================= Rekam video =================
+
+    private fun prepareRecorder() {
+        releaseRecorder()
+        tempFile?.delete()
+        val f = File(context.cacheDir, "rec_${System.currentTimeMillis()}.mp4")
+        tempFile = f
+        val hevc = pickCodec(res, fps) == MediaFormat.MIMETYPE_VIDEO_HEVC
+        val audio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val bitrate = (res.mbps * 1_000_000L * (if (fps >= 60) 3 else 2) / 2).toInt()
+
+        @Suppress("DEPRECATION")
+        val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
+        if (audio) r.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+        r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+        r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        r.setOutputFile(f.absolutePath)
+        r.setVideoEncodingBitRate(bitrate)
+        r.setVideoFrameRate(fps)
+        r.setVideoSize(res.w, res.h)
+        r.setVideoEncoder(if (hevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
+        if (audio) {
+            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            r.setAudioEncodingBitRate(192_000)
+            r.setAudioSamplingRate(48_000)
+        }
+        r.setOrientationHint(sensorOrientation) // layar dikunci portrait
+        r.prepare()
+        recorder = r
+    }
+
+    private fun releaseRecorder() {
+        try { recorder?.reset(); recorder?.release() } catch (_: Exception) {}
+        recorder = null
+    }
+
+    private fun startRecording() {
+        val r = recorder ?: return
+        try {
+            r.start()
+            recStartMs = SystemClock.elapsedRealtime()
+            recording = true
+        } catch (e: Exception) {
+            Log.e(tag, "start rekam gagal", e)
+        }
+    }
+
+    private fun stopRecording(restart: Boolean) {
+        val f = tempFile
+        var ok = true
+        recording = false
+        try { session?.stopRepeating(); session?.abortCaptures() } catch (_: Exception) {}
+        try { recorder?.stop() } catch (_: RuntimeException) { ok = false } // terlalu singkat
+        releaseRecorder()
+        tempFile = null
+        if (ok && f != null) io.execute { saveVideo(f) } else f?.delete()
+        if (restart) startSession()
+    }
+
+    // ================= Simpan ke galeri =================
+
+    private fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    private fun saveImage(reader: ImageReader) {
+        val image = try { reader.acquireNextImage() } catch (_: Exception) { return }
+        val buf = image.planes[0].buffer
+        val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
+        image.close()
+        io.execute {
+            val cv = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "JC_${stamp()}.jpg")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/JordiCam")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return@execute
+            resolver.openOutputStream(uri)?.use { it.write(bytes) }
+            cv.clear(); cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(uri, cv, null, null)
+            publish(uri, "image/jpeg")
+        }
+    }
+
+    private fun saveVideo(f: File) {
+        val cv = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "JC_${stamp()}.mp4")
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/JordiCam")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
+        if (uri == null) { f.delete(); return }
+        resolver.openOutputStream(uri)?.use { out -> f.inputStream().use { it.copyTo(out) } }
+        cv.clear(); cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        resolver.update(uri, cv, null, null)
+        f.delete()
+        publish(uri, "video/mp4")
+    }
+
+    private fun publish(uri: Uri, mime: String) {
+        lastUri = uri
+        lastMime = mime
+        val bmp = try { context.contentResolver.loadThumbnail(uri, Size(240, 240), null) } catch (_: Exception) { null }
+        if (bmp != null) thumb = bmp
+    }
+}
