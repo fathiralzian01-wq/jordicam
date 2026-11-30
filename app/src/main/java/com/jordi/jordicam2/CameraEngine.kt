@@ -153,6 +153,7 @@ class CameraEngine(private val context: Context) {
     fun changeMode(m: CamMode) {
         if (recording || m == mode) return
         mode = m
+        if (m == CamMode.VIDEO && flash == FlashMode.AUTO) flash = FlashMode.OFF
         handler.post { startSession() }
     }
 
@@ -363,6 +364,13 @@ class CameraEngine(private val context: Context) {
         aeRanges.firstOrNull { it.lower == f && it.upper == f }
             ?: aeRanges.filter { it.upper == f }.minByOrNull { it.lower }
 
+    /** Rentang fps selebar mungkin (min 15) supaya exposure bisa lebih lama di tempat gelap. */
+    private fun lowLightRange(f: Int): Range<Int>? =
+        aeRanges.filter { it.upper == f && it.lower >= 15 }.minByOrNull { it.lower } ?: fpsRange(f)
+
+    private fun previewRange(): Range<Int>? =
+        aeRanges.filter { it.upper == 30 }.minByOrNull { it.lower }
+
     private fun pickCodec(r: Res, f: Int): String? {
         val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
         for (mime in listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)) {
@@ -493,7 +501,14 @@ class CameraEngine(private val context: Context) {
             if (video) recorder?.surface?.let { b.addTarget(it) }
             else liveRec?.surface?.let { b.addTarget(it) }
             applyCommon(b, video)
-            if (video) fpsRange(fps)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            val range = if (video) lowLightRange(fps) else previewRange()
+            range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            // Low Light Boost (Android 15+, hanya di perangkat yang mendukung; nilai 6)
+            if (flash == FlashMode.OFF &&
+                chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)?.contains(6) == true
+            ) {
+                b.set(CaptureRequest.CONTROL_AE_MODE, 6)
+            }
             s.setRepeatingRequest(b.build(), null, handler)
         } catch (e: Exception) {
             Log.e(tag, "startRepeating", e)
