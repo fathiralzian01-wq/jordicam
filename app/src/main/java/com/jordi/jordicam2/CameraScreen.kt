@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -78,15 +79,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -114,7 +118,7 @@ private fun applyTransform(tv: TextureView, pw: Int, ph: Int, front: Boolean) {
     var sy = 1f
     if (viewAspect > contentAspect) sy = viewAspect / contentAspect else sx = contentAspect / viewAspect
     val m = Matrix()
-    m.setScale(if (front) -sx else sx, sy, vw / 2f, vh / 2f)
+    m.setScale(sx, sy, vw / 2f, vh / 2f) // kamera depan tidak di-mirror
     tv.setTransform(m)
 }
 
@@ -128,6 +132,9 @@ fun CameraScreen(engine: CameraEngine) {
     var showQuality by remember { mutableStateOf(false) }
     var countdown by remember { mutableStateOf(0) }
     val zoomJob = remember { arrayOfNulls<Job>(1) }
+    val focusJob = remember { arrayOfNulls<Job>(1) }
+    var focusPos by remember { mutableStateOf<Offset?>(null) }
+    val focusScale = remember { Animatable(1.5f) }
     val video = engine.mode == CamMode.VIDEO
 
     fun closeOverlays() { showPanel = false; showEv = false; showQuality = false }
@@ -203,6 +210,11 @@ fun CameraScreen(engine: CameraEngine) {
                 },
                 update = { applyTransform(it, engine.previewW, engine.previewH, engine.front) },
                 modifier = Modifier.fillMaxSize()
+            )
+
+            // lapisan sentuhan: pinch = zoom, tap = fokus, tekan lama = info debug
+            Box(
+                Modifier.fillMaxSize()
                     .pointerInput(Unit) {
                         detectTransformGestures { _, _, z, _ ->
                             zoomJob[0]?.cancel()
@@ -211,8 +223,48 @@ fun CameraScreen(engine: CameraEngine) {
                                 .coerceIn(engine.zoomMin, engine.zoomMax)
                         }
                     }
-                    .pointerInput(Unit) { detectTapGestures { closeOverlays() } }
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onLongPress = { engine.debugOn = !engine.debugOn },
+                            onTap = { pos ->
+                                if (showPanel || showQuality || showEv) {
+                                    closeOverlays()
+                                } else if (engine.canFocus) {
+                                    // posisi sentuhan -> posisi pada gambar (membalik crop/skala preview)
+                                    val vw = size.width.toFloat()
+                                    val vh = size.height.toFloat()
+                                    val contentAspect = engine.previewH.toFloat() / engine.previewW.toFloat()
+                                    val viewAspect = vw / vh
+                                    var sx = 1f
+                                    var sy = 1f
+                                    if (viewAspect > contentAspect) sy = viewAspect / contentAspect else sx = contentAspect / viewAspect
+                                    val u = (((pos.x - vw / 2f) / sx + vw / 2f) / vw).coerceIn(0f, 1f)
+                                    val v = (((pos.y - vh / 2f) / sy + vh / 2f) / vh).coerceIn(0f, 1f)
+                                    engine.focusAt(u, v)
+                                    focusPos = pos
+                                    focusJob[0]?.cancel()
+                                    focusJob[0] = scope.launch {
+                                        focusScale.snapTo(1.5f)
+                                        focusScale.animateTo(1f, tween(220))
+                                        delay(1000)
+                                        focusPos = null
+                                    }
+                                }
+                            }
+                        )
+                    }
             )
+
+            // kotak fokus
+            focusPos?.let { p ->
+                val half = with(LocalDensity.current) { 36.dp.toPx() }
+                Box(
+                    Modifier.offset { IntOffset((p.x - half).roundToInt(), (p.y - half).roundToInt()) }
+                        .size(72.dp)
+                        .graphicsLayer { scaleX = focusScale.value; scaleY = focusScale.value }
+                        .border(1.6.dp, Yellow, RoundedCornerShape(6.dp))
+                )
+            }
 
             ZoomBar(
                 engine = engine,
@@ -264,6 +316,14 @@ fun CameraScreen(engine: CameraEngine) {
                     if (engine.ev != 0) TopIcon(Icons.Rounded.Exposure, true) { showEv = !showEv }
                 }
             }
+        }
+
+        if (engine.debugOn) {
+            Text(
+                engine.debugInfo, color = Yellow, fontSize = 11.sp,
+                modifier = Modifier.align(Alignment.TopStart).statusBarsPadding()
+                    .padding(top = 60.dp, start = 8.dp).background(Color.Black.copy(alpha = 0.55f)).padding(4.dp)
+            )
         }
 
         // ---------- Slider exposure ----------
