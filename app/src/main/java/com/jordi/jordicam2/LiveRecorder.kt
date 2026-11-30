@@ -193,7 +193,7 @@ class LiveRecorder(
         if (start < 0) return null
         val startPts = v[start].ptsUs
 
-        val muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG4)
+        val muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         try {
             muxer.setOrientationHint(orientation)
             val vt = muxer.addTrack(vf)
