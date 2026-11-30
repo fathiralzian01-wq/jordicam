@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -13,6 +14,9 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.StreamConfigurationMap
@@ -43,6 +47,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 enum class CamMode { VIDEO, PHOTO }
 enum class FlashMode { OFF, AUTO, ON }
@@ -110,6 +115,9 @@ class CameraEngine(private val context: Context) {
     var nightOk by mutableStateOf(false)
     var heic by mutableStateOf(false)
     var heicOk by mutableStateOf(false)
+    var canFocus by mutableStateOf(false)
+    var debugOn by mutableStateOf(false)
+    var debugInfo by mutableStateOf("")
 
     // ---------- Internal ----------
     private var texture: SurfaceTexture? = null
@@ -129,6 +137,27 @@ class CameraEngine(private val context: Context) {
     @Volatile private var liveBusy = false
     private val jobs = ArrayList<LiveJob>()
     private val repeatFlag = AtomicBoolean(false)
+    private var cameraId = ""
+    private var focusRegion: MeteringRectangle? = null
+    private var focusToken = 0
+    private var lastDebugMs = 0L
+
+    /** Hanya dipakai untuk info debug (tekan lama di preview). */
+    private val repeatCb = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
+            if (!debugOn) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastDebugMs < 400) return
+            lastDebugMs = now
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+            val af = result.get(CaptureResult.CONTROL_AF_STATE)
+            val fr = result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)
+            val shutter = if (exp != null && exp > 0) "1/${(1e9 / exp).roundToInt()}" else "?"
+            debugInfo = "cam $cameraId  ISO $iso  $shutter  AE=$ae AF=$af  fps=$fr"
+        }
+    }
 
     // ================= API publik =================
 
@@ -225,6 +254,69 @@ class CameraEngine(private val context: Context) {
         requestRepeat()
     }
 
+    /**
+     * Fokus + exposure di titik yang disentuh. (u, v) = posisi 0..1 pada gambar yang terlihat (tegak).
+     */
+    fun focusAt(u: Float, v: Float) {
+        handler.post {
+            val c = chars ?: return@post
+            val dev = device ?: return@post
+            val s = session ?: return@post
+            val ps = previewSurface ?: return@post
+            val arr = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+            // gambar tegak -> koordinat sensor (0..1), menurut orientasi sensor
+            val xn: Float
+            val yn: Float
+            when (sensorOrientation) {
+                90 -> { xn = v; yn = 1f - u }
+                270 -> { xn = 1f - v; yn = u }
+                180 -> { xn = 1f - u; yn = 1f - v }
+                else -> { xn = u; yn = v }
+            }
+            // area yang terlihat setelah zoom = potongan tengah dari sensor
+            val cw = arr.width() / zoom
+            val ch = arr.height() / zoom
+            val left = arr.left + (arr.width() - cw) / 2f
+            val top = arr.top + (arr.height() - ch) / 2f
+            val cx = (left + xn * cw).toInt()
+            val cy = (top + yn * ch).toInt()
+            val half = minOf(arr.width(), arr.height()) / 10
+            val r = Rect(
+                (cx - half).coerceAtLeast(arr.left), (cy - half).coerceAtLeast(arr.top),
+                (cx + half).coerceAtMost(arr.right - 1), (cy + half).coerceAtMost(arr.bottom - 1)
+            )
+            focusRegion = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+            val token = ++focusToken
+            try {
+                val video = mode == CamMode.VIDEO
+                val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                b.addTarget(ps)
+                applyCommon(b, video)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                s.capture(b.build(), null, handler)
+                startRepeating()
+                // setelah fokus terkunci sebentar, kembali ke auto fokus kontinu
+                handler.postDelayed({
+                    if (focusToken == token) {
+                        try {
+                            val cb = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                            cb.addTarget(ps)
+                            applyCommon(cb, mode == CamMode.VIDEO)
+                            cb.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                            session?.capture(cb.build(), null, handler)
+                        } catch (_: Exception) {}
+                    }
+                }, 2000)
+                // area fokus dilepas otomatis setelah 6 detik
+                handler.postDelayed({
+                    if (focusToken == token) { focusRegion = null; requestRepeat() }
+                }, 6000)
+            } catch (e: Exception) {
+                Log.e(tag, "focusAt", e)
+            }
+        }
+    }
+
     fun toggleRecord() = handler.post { if (recording) stopRecording(true) else startRecording() }
 
     private fun nowUs() = SystemClock.elapsedRealtimeNanos() / 1000
@@ -276,6 +368,10 @@ class CameraEngine(private val context: Context) {
         val c = manager.getCameraCharacteristics(id)
         chars = c
         sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        cameraId = id
+        focusRegion = null
+        canFocus = (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0 ||
+            (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0
         hasFlash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         if (!hasFlash) flash = FlashMode.OFF
         val zr = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
@@ -366,7 +462,7 @@ class CameraEngine(private val context: Context) {
 
     /** Rentang fps selebar mungkin (min 15) supaya exposure bisa lebih lama di tempat gelap. */
     private fun lowLightRange(f: Int): Range<Int>? =
-        aeRanges.filter { it.upper == f && it.lower >= 15 }.minByOrNull { it.lower } ?: fpsRange(f)
+        aeRanges.filter { it.upper == f && it.lower >= (if (front) 10 else 15) }.minByOrNull { it.lower } ?: fpsRange(f)
 
     private fun previewRange(): Range<Int>? =
         aeRanges.filter { it.upper == 30 }.minByOrNull { it.lower }
@@ -471,14 +567,28 @@ class CameraEngine(private val context: Context) {
         }
     }
 
+    /** Kamera depan diberi bias +0,67 EV (tidak tampil di UI) karena sensornya kecil dan cenderung gelap. */
+    private fun baseBias(): Int = if (front && evStep > 0f) (0.67f / evStep).roundToInt() else 0
+
     private fun applyCommon(b: CaptureRequest.Builder, video: Boolean) {
-        val want = if (video) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-        else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-        if (chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(want) == true) {
-            b.set(CaptureRequest.CONTROL_AF_MODE, want)
+        val c = chars
+        // Auto fokus: pakai mode kontinu yang tersedia, kalau tidak ada pakai AUTO
+        val modes = c?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+        val prefs = if (video) {
+            listOf(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+        } else {
+            listOf(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO, CaptureRequest.CONTROL_AF_MODE_AUTO)
         }
+        prefs.firstOrNull { it in modes }?.let { b.set(CaptureRequest.CONTROL_AF_MODE, it) }
+
+        // titik fokus & exposure dari tap
+        focusRegion?.let { r ->
+            if ((c?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(r))
+            if ((c?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(r))
+        }
+
         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
-        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
+        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (ev + baseBias()).coerceIn(evMin, evMax))
         effects.getOrNull(styleIdx)?.let { b.set(CaptureRequest.CONTROL_EFFECT_MODE, it) }
         if (night && nightOk && !video) {
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
@@ -509,7 +619,7 @@ class CameraEngine(private val context: Context) {
             ) {
                 b.set(CaptureRequest.CONTROL_AE_MODE, 6)
             }
-            s.setRepeatingRequest(b.build(), null, handler)
+            s.setRepeatingRequest(b.build(), repeatCb, handler)
         } catch (e: Exception) {
             Log.e(tag, "startRepeating", e)
         }
