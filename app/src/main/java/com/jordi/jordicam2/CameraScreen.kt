@@ -23,6 +23,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
@@ -52,6 +53,12 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -355,16 +362,16 @@ fun CameraScreen(engine: CameraEngine) {
     Box(Modifier.fillMaxSize().background(BackdropGray)) {
 
         // ---------- Preview ----------
+        val targetRatio = if (video) engine.vratioEff.rh.toFloat() / engine.vratioEff.rw
+            else if (engine.aspect169) 9f / 16f else 3f / 4f
+        val ratioAnim by animateFloatAsState(targetRatio, tween(320, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)), label = "previewRatio")
         val previewMod = if (fullVideo) Modifier.fillMaxSize()
         else Modifier
             .align(Alignment.TopCenter)
             .statusBarsPadding()
             .padding(top = 56.dp)
             .fillMaxWidth()
-            .aspectRatio(
-                if (video) engine.vratioEff.rh.toFloat() / engine.vratioEff.rw
-                else if (engine.aspect169) 9f / 16f else 3f / 4f
-            )
+            .aspectRatio(ratioAnim)
 
         Box(previewMod) {
             AndroidView(
@@ -460,7 +467,7 @@ fun CameraScreen(engine: CameraEngine) {
                     engine = engine,
                     onPreset = { zoomTo(it) },
                     onLongPress = { showDial = true },
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (fullVideo) 262.dp else 14.dp)
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (fullVideo) 262.dp else 20.dp)
                 )
             }
         }
@@ -481,11 +488,18 @@ fun CameraScreen(engine: CameraEngine) {
         Row(
             Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().height(56.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally)
+            horizontalArrangement = Arrangement.spacedBy(26.dp, Alignment.CenterHorizontally)
         ) {
             if (video && engine.recording) {
                 RecordingPill(engine)
             } else {
+                if (!video) {
+                    Text(
+                        if (engine.heic) "HEIF" else "JPEG",
+                        color = if (engine.heic) Yellow else Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.bounceClick { if (engine.heicOk) engine.toggleFormat() }
+                    )
+                }
                 if (engine.hasFlash) {
                     val icon = when (engine.flash) {
                         FlashMode.OFF -> Icons.Rounded.FlashOff
@@ -494,7 +508,7 @@ fun CameraScreen(engine: CameraEngine) {
                     }
                     TopIcon(icon, engine.flash != FlashMode.OFF) { engine.cycleFlash() }
                 }
-                RatioChip(
+                if (video) RatioChip(
                     if (video) engine.vratio.label else if (engine.aspect169) "16:9" else "4:3",
                     if (video) engine.vratio != VideoRatio.R169 else engine.aspect169
                 ) { if (video) engine.cycleRatio() else engine.toggleAspect() }
@@ -519,7 +533,6 @@ fun CameraScreen(engine: CameraEngine) {
                     if (engine.timer > 0) TopIcon(Icons.Rounded.Timer, true) { engine.cycleTimer() }
                     if (engine.ev != 0) TopIcon(Icons.Rounded.Exposure, true) { showEv = !showEv; showDepth = false }
                 }
-                TopIcon(Icons.Rounded.Menu, false) { showPanel = true; showEv = false; showQuality = false; showDepth = false }
             }
         }
 
@@ -647,21 +660,54 @@ fun CameraScreen(engine: CameraEngine) {
                 Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Shutter(engine) {
-                    when {
-                        video -> engine.toggleRecord()
-                        countdown > 0 -> {}
-                        engine.timer > 0 -> scope.launch {
-                            for (i in engine.timer downTo 1) { countdown = i; delay(1000) }
-                            countdown = 0
-                            shoot()
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 32.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    GlassCircle(46.dp, onClick = {
+                        if (video) {
+                            Toast.makeText(context, "Blur latar hanya untuk foto", Toast.LENGTH_SHORT).show()
+                        } else if (!showDepth) {
+                            engine.depth = true; showDepth = true; showEv = false
+                        } else {
+                            showDepth = false
                         }
-                        else -> shoot()
+                    }) {
+                        Text(
+                            "ƒ", color = if (engine.depth) Yellow else Color.White, fontSize = 21.sp,
+                            fontStyle = FontStyle.Italic, fontFamily = FontFamily.Serif
+                        )
+                    }
+
+                    Shutter(engine) {
+                        when {
+                            video -> engine.toggleRecord()
+                            countdown > 0 -> {}
+                            engine.timer > 0 -> scope.launch {
+                                for (i in engine.timer downTo 1) { countdown = i; delay(1000) }
+                                countdown = 0
+                                shoot()
+                            }
+                            else -> shoot()
+                        }
+                    }
+
+                    GlassCircle(46.dp, onClick = { showPanel = true; showEv = false; showQuality = false }) {
+                        Canvas(Modifier.size(19.dp)) {
+                            val gap = size.width / 3f
+                            for (r in 0..2) for (c in 0..2) {
+                                drawCircle(
+                                    Color.White, radius = 2.2.dp.toPx(),
+                                    center = Offset(gap * (c + 0.5f), gap * (r + 0.5f))
+                                )
+                            }
+                        }
                     }
                 }
-                Spacer(Modifier.height(44.dp))
+                Spacer(Modifier.height(36.dp))
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 32.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -690,8 +736,10 @@ fun CameraScreen(engine: CameraEngine) {
         AnimatedVisibility(
             visible = showPanel,
             modifier = Modifier.align(Alignment.BottomCenter),
-            enter = fadeIn() + slideInVertically { it / 2 },
-            exit = fadeOut() + slideOutVertically { it / 2 }
+            enter = fadeIn(tween(220)) +
+                slideInVertically(tween(380, easing = CubicBezierEasing(0.2f, 0.9f, 0.25f, 1f))) { it / 2 } +
+                scaleIn(tween(380, easing = CubicBezierEasing(0.2f, 0.9f, 0.25f, 1f)), initialScale = 0.94f, transformOrigin = TransformOrigin(0.5f, 1f)),
+            exit = fadeOut(tween(160)) + slideOutVertically(tween(240)) { it / 2 }
         ) {
             SettingsPanel(
                 engine = engine,
@@ -731,7 +779,7 @@ private fun TopIcon(icon: ImageVector, active: Boolean, onClick: () -> Unit) {
     val tint by animateColorAsState(if (active) Yellow else Color.White, label = "topIcon")
     Icon(
         icon, null, tint = tint,
-        modifier = Modifier.bounceClick(onClick = onClick).size(24.dp)
+        modifier = Modifier.bounceClick(onClick = onClick).size(22.dp)
     )
 }
 
@@ -797,14 +845,14 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress
     if (presets.size < 2) return
     val activeIdx = presets.indexOfLast { it <= engine.zoom + 0.02f }.coerceAtLeast(0)
     Row(
-        modifier.glass(RoundedCornerShape(50), 0.9f).padding(4.dp).animateContentSize(),
+        modifier.clip(RoundedCornerShape(50)).background(Color.Black.copy(alpha = 0.2f)).padding(3.dp).animateContentSize(),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         presets.forEachIndexed { i, p ->
             val active = i == activeIdx
             val size by animateDpAsState(
-                if (active) 46.dp else 34.dp,
+                if (active) 38.dp else 30.dp,
                 spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium), label = "zs"
             )
             val bg by animateColorAsState(if (active) Color.Black.copy(alpha = 0.5f) else Color.Transparent, label = "zb")
@@ -829,11 +877,11 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress
 
 @Composable
 private fun ModeItem(label: String, sel: Boolean, onClick: () -> Unit) {
-    val bg by animateColorAsState(if (sel) Color.Black.copy(alpha = 0.45f) else Color.Transparent, label = "modeBg")
+    val bg by animateColorAsState(if (sel) Color.Black.copy(alpha = 0.55f) else Color.Transparent, label = "modeBg")
     val fg by animateColorAsState(if (sel) Yellow else Color.White, label = "modeFg")
     Box(
         Modifier.bounceClick(onClick = onClick).clip(RoundedCornerShape(50)).background(bg)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .widthIn(min = 62.dp).padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp)
@@ -845,7 +893,7 @@ private fun ModeItem(label: String, sel: Boolean, onClick: () -> Unit) {
 private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit) {
     val inVideo = engine.mode == CamMode.VIDEO
     Row(
-        Modifier.clip(RoundedCornerShape(50)).background(Color.Black.copy(alpha = 0.32f)).padding(3.dp)
+        Modifier.clip(RoundedCornerShape(50)).background(Color.Black.copy(alpha = 0.38f)).padding(3.dp)
             .animateContentSize()
             .pointerInput(Unit) {
                 var acc = 0f
@@ -890,10 +938,15 @@ private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit) {
 @Composable
 private fun Shutter(engine: CameraEngine, onClick: () -> Unit) {
     val video = engine.mode == CamMode.VIDEO
-    val inner by animateDpAsState(if (engine.recording) 30.dp else 62.dp, label = "inner")
+    var tapped by remember { mutableStateOf(false) }
+    LaunchedEffect(tapped) { if (tapped) { delay(120); tapped = false } }
+    val inner by animateDpAsState(
+        if (engine.recording) 30.dp else if (tapped) 50.dp else 62.dp,
+        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium), label = "inner"
+    )
     val corner by animateDpAsState(if (engine.recording) 8.dp else 31.dp, label = "corner")
     Box(
-        Modifier.bounceClick(onClick = onClick).size(78.dp).clip(CircleShape).border(4.dp, Color.White, CircleShape),
+        Modifier.bounceClick(onClick = { tapped = true; onClick() }).size(78.dp).clip(CircleShape).border(4.dp, Color.White, CircleShape),
         contentAlignment = Alignment.Center
     ) {
         Box(
@@ -920,6 +973,22 @@ private fun GalleryThumb(engine: CameraEngine, onClick: () -> Unit) {
 
 // ---------------------------------- Panel 3x3 ----------------------------------
 
+/** Muncul membesar dengan jeda berurutan (efek pop seperti iOS). */
+@Composable
+private fun PopIn(index: Int, content: @Composable () -> Unit) {
+    val a = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        delay(index * 28L + 60L)
+        a.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium))
+    }
+    Box(Modifier.graphicsLayer {
+        val v = a.value
+        val sc = 0.55f + 0.45f * v
+        scaleX = sc; scaleY = sc
+        alpha = v.coerceIn(0f, 1f)
+    }) { content() }
+}
+
 @Composable
 private fun SettingsPanel(
     engine: CameraEngine,
@@ -930,26 +999,9 @@ private fun SettingsPanel(
     onPro: () -> Unit,
     onWatermarkEdit: () -> Unit
 ) {
-    Column(
-        Modifier.fillMaxWidth().navigationBarsPadding().padding(12.dp)
-            .glass(RoundedCornerShape(40.dp), 1.6f)
-            .pointerInput(Unit) {
-                var acc = 0f
-                detectVerticalDragGestures(onDragEnd = { acc = 0f }) { _, d ->
-                    acc += d
-                    if (acc > 60f) { acc = 0f; onClose() }
-                }
-            }
-            .padding(horizontal = 10.dp, vertical = 12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(
-            Modifier.width(44.dp).height(5.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.55f))
-                .clickable { onClose() }
-        )
-        Spacer(Modifier.height(16.dp))
-
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+    val maxH = (LocalConfiguration.current.screenHeightDp * 0.66f).dp
+    val tiles: List<@Composable () -> Unit> = listOf(
+        {
             Tile("FLASH", engine.flash != FlashMode.OFF, engine.hasFlash, { engine.cycleFlash() }) { tint ->
                 Icon(
                     when (engine.flash) {
@@ -959,12 +1011,37 @@ private fun SettingsPanel(
                     }, null, tint = tint, modifier = Modifier.size(28.dp)
                 )
             }
+        },
+        {
+            Tile("DEPTH", engine.depth, !video && !engine.heic, onDepth) { tint ->
+                Icon(Icons.Rounded.BlurOn, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+        },
+        {
             Tile("LIVE", engine.live, !video, { engine.toggleLive() }) { tint ->
                 Icon(
                     if (engine.live) Icons.Rounded.MotionPhotosOn else Icons.Rounded.MotionPhotosOff,
                     null, tint = tint, modifier = Modifier.size(28.dp)
                 )
             }
+        },
+        {
+            Tile("TIMER", engine.timer > 0, true, { engine.cycleTimer() }) { tint ->
+                if (engine.timer > 0) Text("${engine.timer}s", color = tint, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                else Icon(Icons.Rounded.TimerOff, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+        },
+        {
+            Tile("EXPOSURE", engine.ev != 0, engine.evMax > engine.evMin, onExposure) { tint ->
+                Icon(Icons.Rounded.Exposure, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+        },
+        {
+            Tile("STYLES", engine.styleIdx != 0, engine.effects.size > 1, { engine.cycleStyle() }) { tint ->
+                Icon(Icons.Rounded.Palette, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+        },
+        {
             Tile(
                 "ASPECT", if (video) engine.vratio != VideoRatio.R169 else engine.aspect169, true,
                 { if (video) engine.cycleRatio() else engine.toggleAspect() }
@@ -974,46 +1051,36 @@ private fun SettingsPanel(
                     color = tint, fontSize = 14.sp, fontWeight = FontWeight.Bold
                 )
             }
-            Tile("TIMER", engine.timer > 0, true, { engine.cycleTimer() }) { tint ->
-                if (engine.timer > 0) Text("${engine.timer}s", color = tint, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                else Icon(Icons.Rounded.TimerOff, null, tint = tint, modifier = Modifier.size(28.dp))
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            Tile("EXPOSURE", engine.ev != 0, engine.evMax > engine.evMin, onExposure) { tint ->
-                Icon(Icons.Rounded.Exposure, null, tint = tint, modifier = Modifier.size(28.dp))
-            }
-            Tile("STYLES", engine.styleIdx != 0, engine.effects.size > 1, { engine.cycleStyle() }) { tint ->
-                Icon(Icons.Rounded.Palette, null, tint = tint, modifier = Modifier.size(28.dp))
-            }
-            Tile("DEPTH", engine.depth, !video && !engine.heic, onDepth) { tint ->
-                Icon(Icons.Rounded.BlurOn, null, tint = tint, modifier = Modifier.size(28.dp))
-            }
-            Tile("NIGHT", engine.night, engine.nightOk && !video && !engine.pro, { engine.toggleNight() }) { tint ->
+        },
+        {
+            Tile("NIGHT MODE", engine.night, engine.nightOk && !video && !engine.pro, { engine.toggleNight() }) { tint ->
                 Icon(Icons.Rounded.Bedtime, null, tint = tint, modifier = Modifier.size(28.dp))
             }
-        }
-        Spacer(Modifier.height(14.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        },
+        {
+            Tile("GRID", engine.grid, true, { engine.grid = !engine.grid }) { tint ->
+                Icon(Icons.Rounded.GridOn, null, tint = tint, modifier = Modifier.size(26.dp))
+            }
+        },
+        {
+            Tile("LEVEL", engine.level, true, { engine.level = !engine.level }) { tint ->
+                Icon(Icons.Rounded.Straighten, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+        },
+        {
             Tile("FORMAT", engine.heic, engine.heicOk && !video, { engine.toggleFormat() }) { tint ->
                 Text(
                     if (engine.heic) "HEIC" else "JPEG", color = tint, fontSize = 12.sp,
                     fontWeight = FontWeight.Bold, textAlign = TextAlign.Center
                 )
             }
-            Tile("GRID", engine.grid, true, { engine.grid = !engine.grid }) { tint ->
-                Icon(Icons.Rounded.GridOn, null, tint = tint, modifier = Modifier.size(26.dp))
-            }
-            Tile("LEVEL", engine.level, true, { engine.level = !engine.level }) { tint ->
-                Icon(Icons.Rounded.Straighten, null, tint = tint, modifier = Modifier.size(28.dp))
-            }
+        },
+        {
             Tile("HISTO", engine.histo, true, { engine.histo = !engine.histo }) { tint ->
                 Icon(Icons.Rounded.BarChart, null, tint = tint, modifier = Modifier.size(28.dp))
             }
-        }
-        Spacer(Modifier.height(14.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        },
+        {
             Tile(
                 "MARK", engine.watermark, !video,
                 { if (!engine.watermark && engine.watermarkName.isBlank()) onWatermarkEdit(); engine.watermark = !engine.watermark },
@@ -1021,19 +1088,62 @@ private fun SettingsPanel(
             ) { tint ->
                 Icon(Icons.Rounded.BrandingWatermark, null, tint = tint, modifier = Modifier.size(26.dp))
             }
+        },
+        {
             Tile("HDR", engine.hdr, !video && !engine.heic && !engine.pro, { engine.toggleHdr() }) { tint ->
                 Icon(Icons.Rounded.HdrOn, null, tint = tint, modifier = Modifier.size(28.dp))
             }
+        },
+        {
             Tile("STABIL", engine.stab, true, { engine.toggleStab() }) { tint ->
                 Icon(Icons.Rounded.VideoStable, null, tint = tint, modifier = Modifier.size(28.dp))
             }
+        },
+        {
             Tile("PRO", engine.pro, engine.proOk && !video && !engine.hdr, onPro) { tint ->
                 Icon(Icons.Rounded.Tune, null, tint = tint, modifier = Modifier.size(28.dp))
             }
         }
-        Spacer(Modifier.height(12.dp))
-        SmallChip("✎  Nama watermark: " + engine.watermarkName.ifBlank { "JordiCam" }, false, true, onWatermarkEdit)
-        Spacer(Modifier.height(6.dp))
+    )
+
+    Column(
+        Modifier.fillMaxWidth().navigationBarsPadding().padding(10.dp)
+            .glass(RoundedCornerShape(40.dp), 1.6f)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // gagang: ketuk atau seret ke bawah untuk menutup
+        Box(
+            Modifier.fillMaxWidth().height(26.dp)
+                .pointerInput(Unit) {
+                    var acc = 0f
+                    detectVerticalDragGestures(onDragEnd = { acc = 0f }) { _, d ->
+                        acc += d
+                        if (acc > 50f) { acc = 0f; onClose() }
+                    }
+                }
+                .clickable { onClose() },
+            contentAlignment = Alignment.Center
+        ) {
+            Box(Modifier.width(44.dp).height(5.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.55f)))
+        }
+        Column(
+            Modifier.heightIn(max = maxH).verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            tiles.chunked(3).forEachIndexed { r, rowTiles ->
+                Row(
+                    Modifier.fillMaxWidth().padding(top = if (r == 0) 6.dp else 18.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    rowTiles.forEachIndexed { c, t -> PopIn(r * 3 + c) { t() } }
+                    repeat(3 - rowTiles.size) { Spacer(Modifier.width(84.dp)) }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            SmallChip("✎  Nama watermark: " + engine.watermarkName.ifBlank { "JordiCam" }, false, true, onWatermarkEdit)
+            Spacer(Modifier.height(6.dp))
+        }
     }
 }
 
@@ -1083,16 +1193,16 @@ private fun Tile(
     val tint by animateColorAsState(if (active) Yellow else Color.White, label = "tile")
     Column(
         Modifier.bounceClick(enabled = enabled, onLongClick = onLongClick, onClick = onClick)
-            .width(76.dp).alpha(if (enabled) 1f else 0.35f),
+            .width(84.dp).alpha(if (enabled) 1f else 0.35f),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            Modifier.size(54.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.38f))
+            Modifier.size(64.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.16f))
                 .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape),
             contentAlignment = Alignment.Center
         ) { content(tint) }
-        Spacer(Modifier.height(7.dp))
-        Text(label, color = tint.copy(alpha = if (active) 1f else 0.85f), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+        Spacer(Modifier.height(8.dp))
+        Text(label, color = tint.copy(alpha = if (active) 1f else 0.85f), fontSize = 10.5.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.8.sp)
     }
 }
 
