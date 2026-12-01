@@ -91,6 +91,7 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.TimerOff
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -1333,6 +1334,7 @@ private fun DockChip(text: String, active: Boolean = false, onClick: () -> Unit 
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DockSlider(
     value: Float,
