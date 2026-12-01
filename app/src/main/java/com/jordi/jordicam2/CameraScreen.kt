@@ -147,6 +147,13 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.text.TextStyle
 
 private val Yellow = Color(0xFFFFD60A)
 private val RecRed = Color(0xFFFF3B30)
@@ -240,7 +247,7 @@ half4 main(float2 coord) {
 
 private fun syncDepth(tv: TextureView, e: CameraEngine, mask: Bitmap?) {
     if (Build.VERSION.SDK_INT < 33) return
-    val on = e.depth && e.mode == CamMode.PHOTO
+    val on = e.depth && (e.mode == CamMode.PHOTO || e.vkind == VideoKind.CINEMATIC)
     val vw = tv.width.toFloat()
     val vh = tv.height.toFloat()
     if (!on || vw == 0f || vh == 0f || e.previewW == 0) { tv.setRenderEffect(null); return }
@@ -291,6 +298,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
     var showQuality by remember { mutableStateOf(false) }
     var showDial by remember { mutableStateOf(false) }
     var showPro by remember { mutableStateOf(false) }
+    var showAperture by remember { mutableStateOf(false) }
     var showWmDialog by remember { mutableStateOf(false) }
     var histoBins by remember { mutableStateOf<FloatArray?>(null) }
     var countdown by remember { mutableStateOf(0) }
@@ -307,7 +315,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
         showDepth && !video -> 200.dp
         showPro && engine.pro && !video -> 230.dp
         showQuality && video && !engine.recording -> 190.dp
-        showEv -> 112.dp
+        showEv && !engine.recording && !showAperture -> 112.dp
         else -> 0.dp
     }
     val dockLift by animateDpAsState(dockH, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessLow), label = "dockLift")
@@ -340,6 +348,8 @@ private fun CameraScreenContent(engine: CameraEngine) {
     LaunchedEffect(engine.front) { zoomTarget = 1f }
     // di mode video, slider eksposur langsung muncul di bawah (ketuk preview untuk menyembunyikan)
     LaunchedEffect(video) { showEv = video; showQuality = false }
+    // bar aperture hanya ada di mode Sinematik
+    LaunchedEffect(video, engine.vkind) { if (!(video && engine.vkind == VideoKind.CINEMATIC)) showAperture = false }
     // histogram langsung: ambil gambar kecil dari preview beberapa kali per detik
     LaunchedEffect(engine.histo) {
         if (!engine.histo) { histoBins = null; return@LaunchedEffect }
@@ -358,8 +368,8 @@ private fun CameraScreenContent(engine: CameraEngine) {
     LaunchedEffect(showDial, zoomTarget) { if (showDial) { delay(2800); showDial = false } }
 
     // AI di preview: ~10x per detik, ambil gambar kecil dari kamera lalu cari orangnya
-    LaunchedEffect(engine.depth, engine.mode) {
-        if (!engine.depth || engine.mode != CamMode.PHOTO || Build.VERSION.SDK_INT < 33) {
+    LaunchedEffect(engine.depth, engine.mode, engine.vkind) {
+        if (!engine.depth || !(engine.mode == CamMode.PHOTO || engine.vkind == VideoKind.CINEMATIC) || Build.VERSION.SDK_INT < 33) {
             previewMask = null
             return@LaunchedEffect
         }
@@ -515,13 +525,6 @@ private fun CameraScreenContent(engine: CameraEngine) {
                     onZoom = { zoomJob[0]?.cancel(); zoomTarget = it },
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (if (fullVideo) 248.dp else 0.dp) + dockLift)
                 )
-            } else {
-                ZoomBar(
-                    engine = engine,
-                    onPreset = { zoomTo(it) },
-                    onLongPress = { showDial = true },
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (if (fullVideo) 262.dp else 20.dp) + dockLift)
-                )
             }
         }
 
@@ -591,6 +594,14 @@ private fun CameraScreenContent(engine: CameraEngine) {
             )
         }
 
+        if (video && engine.vkind == VideoKind.CINEMATIC && engine.depth && !engine.recording) {
+            Text(
+                "ƒ " + String.format(Locale.US, "%.1f", 16f - 14.6f * engine.depthBlur),
+                color = Color.White, fontSize = 13.sp, fontStyle = FontStyle.Italic, fontFamily = FontFamily.Serif,
+                modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(top = 18.dp, start = 24.dp)
+            )
+        }
+
         if (engine.debugOn) {
             Text(
                 engine.debugInfo, color = Yellow, fontSize = 11.sp,
@@ -619,31 +630,49 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 AnimatedVisibility(visible = showQuality && video && !engine.recording, enter = liquidEnterBottom(), exit = liquidExitBottom()) {
                     Column { QualityPanel(engine); Spacer(Modifier.height(14.dp)) }
                 }
-                AnimatedVisibility(visible = showEv && engine.evMax > engine.evMin, enter = liquidEnterBottom(), exit = liquidExitBottom()) {
+                AnimatedVisibility(
+                    visible = showEv && engine.evMax > engine.evMin && !engine.recording && !showAperture,
+                    enter = liquidEnterBottom(), exit = liquidExitBottom()
+                ) {
                     Column {
                         EvPanel(engine, video) { showQuality = !showQuality }
                         Spacer(Modifier.height(14.dp))
                     }
                 }
+
+                // ---------- Zoom: tepat di atas tombol rana, pil aktif selalu di tengah ----------
+                Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
+                    if (!showDial) ZoomBar(engine, onPreset = { zoomTo(it) }, onLongPress = { showDial = true })
+                }
+                Spacer(Modifier.height(22.dp))
+
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 32.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    GlassCircle(46.dp, onClick = {
-                        if (video) {
-                            Toast.makeText(context, "Blur latar hanya untuk foto", Toast.LENGTH_SHORT).show()
-                        } else if (!showDepth) {
-                            engine.depth = true; showDepth = true; showEv = false
-                        } else {
-                            showDepth = false
+                    // saat merekam, tombol samping hilang: hanya zoom, waktu (atas) dan tombol stop
+                    if (!engine.recording) {
+                        GlassCircle(46.dp, onClick = {
+                            if (video) {
+                                if (engine.vkind == VideoKind.CINEMATIC) {
+                                    if (showAperture) showAperture = false
+                                    else { engine.depth = true; showAperture = true; showQuality = false }
+                                } else {
+                                    Toast.makeText(context, "Bokeh hanya untuk foto dan mode Sinematik", Toast.LENGTH_SHORT).show()
+                                }
+                            } else if (!showDepth) {
+                                engine.depth = true; showDepth = true; showEv = false
+                            } else {
+                                showDepth = false
+                            }
+                        }) {
+                            Text(
+                                "ƒ", color = if (engine.depth) Yellow else Color.White, fontSize = 21.sp,
+                                fontStyle = FontStyle.Italic, fontFamily = FontFamily.Serif
+                            )
                         }
-                    }) {
-                        Text(
-                            "ƒ", color = if (engine.depth) Yellow else Color.White, fontSize = 21.sp,
-                            fontStyle = FontStyle.Italic, fontFamily = FontFamily.Serif
-                        )
-                    }
+                    } else Spacer(Modifier.size(46.dp))
 
                     Shutter(engine) {
                         when {
@@ -658,37 +687,52 @@ private fun CameraScreenContent(engine: CameraEngine) {
                         }
                     }
 
-                    GlassCircle(46.dp, onClick = { showPanel = true; showEv = false; showQuality = false }) {
-                        Canvas(Modifier.size(19.dp)) {
-                            val gap = size.width / 3f
-                            for (r in 0..2) for (c in 0..2) {
-                                drawCircle(
-                                    Color.White, radius = 2.2.dp.toPx(),
-                                    center = Offset(gap * (c + 0.5f), gap * (r + 0.5f))
-                                )
+                    if (!engine.recording) {
+                        GlassCircle(46.dp, onClick = { showPanel = true; showEv = false; showQuality = false }) {
+                            Canvas(Modifier.size(19.dp)) {
+                                val gap = size.width / 3f
+                                for (r in 0..2) for (c in 0..2) {
+                                    drawCircle(
+                                        Color.White, radius = 2.2.dp.toPx(),
+                                        center = Offset(gap * (c + 0.5f), gap * (r + 0.5f))
+                                    )
+                                }
                             }
                         }
-                    }
+                    } else Spacer(Modifier.size(46.dp))
                 }
                 Spacer(Modifier.height(36.dp))
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    GalleryThumb(engine) {
-                        val uri = engine.lastUri ?: return@GalleryThumb
-                        try {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW).setDataAndType(uri, engine.lastMime)
-                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                            )
-                        } catch (_: Exception) {}
-                    }
-                    ModeCapsule(engine, onPortrait = { already -> showDepth = if (already) !showDepth else true; showEv = false })
-                    val flipRot by animateFloatAsState(if (engine.front) 180f else 0f, tween(450), label = "flipRot")
-                    Box(Modifier.bounceClick { engine.flip() }.size(46.dp).liquidGlass(CircleShape), contentAlignment = Alignment.Center) {
-                        Box(Modifier.graphicsLayer { rotationZ = flipRot }) { FlipIcon(Color.White, 28.dp) }
+
+                // baris paling bawah: tinggi tetap supaya tombol rana tidak turun saat merekam
+                Box(Modifier.fillMaxWidth().height(52.dp), contentAlignment = Alignment.Center) {
+                    if (!engine.recording) {
+                        if (showAperture && video && engine.vkind == VideoKind.CINEMATIC) {
+                            ApertureBar(engine) { showAperture = false }
+                        } else {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                GalleryThumb(engine) {
+                                    val uri = engine.lastUri ?: return@GalleryThumb
+                                    try {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW).setDataAndType(uri, engine.lastMime)
+                                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    } catch (_: Exception) {}
+                                }
+                                ModeCapsule(
+                                    engine,
+                                    onPortrait = { already -> showDepth = if (already) !showDepth else true; showEv = false },
+                                    modifier = Modifier.weight(1f).padding(horizontal = 12.dp)
+                                )
+                                val flipRot by animateFloatAsState(if (engine.front) 180f else 0f, tween(450), label = "flipRot")
+                                Box(Modifier.bounceClick { engine.flip() }.size(46.dp).liquidGlass(CircleShape), contentAlignment = Alignment.Center) {
+                                    Box(Modifier.graphicsLayer { rotationZ = flipRot }) { FlipIcon(Color.White, 28.dp) }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -797,15 +841,23 @@ private fun RecordingPill(engine: CameraEngine) {
             delay(250)
         }
     }
-    Box(Modifier.clip(RoundedCornerShape(50)).background(RecRed).padding(horizontal = 14.dp, vertical = 8.dp)) {
-        Text(String.format(Locale.US, "%02d:%02d", secs / 60, secs % 60), color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    Box(Modifier.clip(RoundedCornerShape(8.dp)).background(RecRed).padding(horizontal = 12.dp, vertical = 5.dp)) {
+        Text(
+            String.format(Locale.US, "%02d.%02d.%02d", secs / 3600, (secs / 60) % 60, secs % 60),
+            color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace
+        )
     }
 }
 
 private fun zoomLabel(z: Float): String =
     if (abs(z - z.roundToInt()) < 0.05f) "${z.roundToInt()}×" else String.format(Locale.US, "%.1f×", z)
 
-/** Pil zoom: pil aktif membesar, berubah jadi nilai zoom saat ini, dan kuning (seperti iOS). */
+private val ZoomShadow = TextStyle(shadow = Shadow(Color.Black.copy(alpha = 0.55f), blurRadius = 6f))
+
+/**
+ * Zoom ala iOS: tanpa kapsul. Hanya pil aktif yang punya lingkaran gelap + angka kuning,
+ * dan pil aktif selalu tepat di tengah layar (di atas tombol rana); yang lain di kiri/kanannya.
+ */
 @Composable
 private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress: () -> Unit, modifier: Modifier = Modifier) {
     val low = engine.zoomMin.takeIf { it < 0.95f && abs(it - 0.5f) > 0.02f }
@@ -813,34 +865,43 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress
         .filter { it >= engine.zoomMin - 0.01f && it <= engine.zoomMax + 0.01f }
     if (presets.size < 2) return
     val activeIdx = presets.indexOfLast { it <= engine.zoom + 0.02f }.coerceAtLeast(0)
-    Row(
-        modifier.liquidGlass(RoundedCornerShape(50)).padding(3.dp).animateContentSize(),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        presets.forEachIndexed { i, p ->
-            val active = i == activeIdx
-            val size by animateDpAsState(
-                if (active) 38.dp else 30.dp,
-                spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium), label = "zs"
+
+    @Composable
+    fun Item(p: Float, active: Boolean) {
+        val size by animateDpAsState(
+            if (active) 40.dp else 30.dp,
+            spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium), label = "zs"
+        )
+        val bg by animateColorAsState(if (active) Color.Black.copy(alpha = 0.55f) else Color.Transparent, label = "zb")
+        val fg by animateColorAsState(if (active) Yellow else Color.White, label = "zf")
+        Box(
+            Modifier.bounceClick(onLongClick = { onLongPress() }, onClick = { onPreset(p) })
+                .size(size).clip(CircleShape).background(bg),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                when {
+                    active -> zoomLabel(engine.zoom)
+                    p < 1f -> ".${(p * 10).roundToInt()}"
+                    else -> p.roundToInt().toString()
+                },
+                color = fg, fontSize = if (active) 14.sp else 13.sp, fontWeight = FontWeight.Bold, style = ZoomShadow
             )
-            val bg by animateColorAsState(if (active) Color.Black.copy(alpha = 0.5f) else Color.Transparent, label = "zb")
-            val fg by animateColorAsState(if (active) Yellow else Color.White, label = "zf")
-            Box(
-                Modifier.bounceClick(onLongClick = { onLongPress() }, onClick = { onPreset(p) })
-                    .size(size).clip(CircleShape).background(bg),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    when {
-                        active -> zoomLabel(engine.zoom)
-                        p < 1f -> ".${(p * 10).roundToInt()}"
-                        else -> p.roundToInt().toString()
-                    },
-                    color = fg, fontSize = if (active) 14.sp else 12.sp, fontWeight = FontWeight.Bold
-                )
-            }
         }
+    }
+
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)
+        ) { presets.take(activeIdx).forEach { Item(it, false) } }
+        Spacer(Modifier.width(6.dp))
+        Item(presets[activeIdx], true)
+        Spacer(Modifier.width(6.dp))
+        Row(
+            Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.Start)
+        ) { presets.drop(activeIdx + 1).forEach { Item(it, false) } }
     }
 }
 
@@ -857,15 +918,16 @@ private fun ModeItem(label: String, sel: Boolean, onPlaced: (LayoutCoordinates) 
 }
 
 /**
- * Bar mode ala iOS: satu "lensa" kaca yang meluncur dan melar mengikuti mode yang dipilih.
- * Urutan seperti iPhone: CINEMATIC muncul di kiri VIDEO saat di mode video, POTRET muncul di kanan FOTO saat di mode foto.
+ * Bar mode ala iOS: kapsul lebar tetap, mode terpilih selalu di tengah, mode di kiri/kanannya
+ * terpotong di tepi kapsul (tidak tampil penuh). Urutan: SINEMATIK · VIDEO · FOTO · POTRET.
  */
 @Composable
-private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit) {
+private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit, modifier: Modifier = Modifier) {
     val inVideo = engine.mode == CamMode.VIDEO
     val l = LocalGlass.current.liquid
+    val labels = remember { listOf("SINEMATIK", "VIDEO", "FOTO", "POTRET") }
     val sel = when {
-        inVideo && engine.vkind == VideoKind.CINEMATIC -> "CINEMATIC"
+        inVideo && engine.vkind == VideoKind.CINEMATIC -> "SINEMATIK"
         inVideo -> "VIDEO"
         engine.depth -> "POTRET"
         else -> "FOTO"
@@ -873,71 +935,124 @@ private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit) {
     val xs = remember { mutableStateMapOf<String, Float>() }
     val ws = remember { mutableStateMapOf<String, Float>() }
     val hs = remember { mutableStateMapOf<String, Float>() }
-    var originX by remember { mutableStateOf(0f) }
+    var boxW by remember { mutableStateOf(0f) }
     fun report(key: String, c: LayoutCoordinates) {
-        val x = c.positionInRoot().x
+        val x = c.positionInParent().x
         val w = c.size.width.toFloat()
         val h = c.size.height.toFloat()
         if (xs[key] != x) xs[key] = x
         if (ws[key] != w) ws[key] = w
         if (hs[key] != h) hs[key] = h
     }
+    fun pick(label: String) {
+        if (engine.recording) return
+        when (label) {
+            "SINEMATIK" -> engine.selectVideo(true)
+            "VIDEO" -> { engine.depth = false; engine.selectVideo(false) }
+            "FOTO" -> { engine.depth = false; engine.changeMode(CamMode.PHOTO) }
+            else -> {
+                val already = !inVideo && engine.depth
+                if (!already) {
+                    if (engine.heic) engine.toggleFormat()
+                    engine.depth = true
+                    engine.changeMode(CamMode.PHOTO)
+                }
+                onPortrait(already)
+            }
+        }
+    }
     val spec = spring<Float>(dampingRatio = 0.80f - 0.32f * l, stiffness = 300f)
-    val lensX by animateFloatAsState(((xs[sel] ?: 0f) - originX), spec, label = "lensX")
-    val lensW by animateFloatAsState(ws[sel] ?: 0f, spec, label = "lensW")
+    val selX = xs[sel] ?: 0f
+    val selW = ws[sel] ?: 0f
+    val shift by animateFloatAsState(
+        if (boxW > 0f && selW > 0f) boxW / 2f - (selX + selW / 2f) else 0f, spec, label = "modeShift"
+    )
+    val lensX by animateFloatAsState(selX, spec, label = "lensX")
+    val lensW by animateFloatAsState(selW, spec, label = "lensW")
     val lensH = hs[sel] ?: 0f
     val dens = LocalDensity.current
 
     Box(
-        Modifier.liquidGlass(RoundedCornerShape(50)).padding(4.dp)
-            .animateContentSize()
-            .onGloballyPositioned { val x = it.positionInRoot().x; if (originX != x) originX = x }
-            .pointerInput(Unit) {
+        modifier.liquidGlass(RoundedCornerShape(50)).padding(4.dp)
+            .clip(RoundedCornerShape(50))
+            .onSizeChanged { if (boxW != it.width.toFloat()) boxW = it.width.toFloat() }
+            .pointerInput(sel) {
                 var acc = 0f
                 detectHorizontalDragGestures(onDragEnd = { acc = 0f }) { _, d ->
                     acc += d
-                    if (acc < -40f) { engine.depth = false; engine.changeMode(CamMode.PHOTO); acc = 0f }
-                    else if (acc > 40f) { engine.selectVideo(false); acc = 0f }
+                    val i = labels.indexOf(sel)
+                    if (acc < -40f) { labels.getOrNull(i + 1)?.let { pick(it) }; acc = 0f }
+                    else if (acc > 40f) { labels.getOrNull(i - 1)?.let { pick(it) }; acc = 0f }
                 }
             }
     ) {
-        if (lensW > 1f && lensH > 1f) {
-            Box(
-                Modifier.align(Alignment.CenterStart)
-                    .offset { IntOffset(lensX.roundToInt(), 0) }
-                    .size(with(dens) { lensW.toDp() }, with(dens) { lensH.toDp() })
-                    .liquidGlass(RoundedCornerShape(50), 2.4f, false)
-            )
+        Box(Modifier.wrapContentWidth(Alignment.Start, unbounded = true).offset { IntOffset(shift.roundToInt(), 0) }) {
+            if (lensW > 1f && lensH > 1f) {
+                Box(
+                    Modifier.align(Alignment.CenterStart)
+                        .offset { IntOffset(lensX.roundToInt(), 0) }
+                        .size(with(dens) { lensW.toDp() }, with(dens) { lensH.toDp() })
+                        .liquidGlass(RoundedCornerShape(50), 2.4f, false)
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                labels.forEach { lb -> ModeItem(lb, sel == lb, { report(lb, it) }) { pick(lb) } }
+            }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            AnimatedVisibility(
-                visible = inVideo,
-                enter = fadeIn() + expandHorizontally(spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow)),
-                exit = fadeOut() + shrinkHorizontally()
-            ) {
-                ModeItem("CINEMATIC", sel == "CINEMATIC", { report("CINEMATIC", it) }) { engine.selectVideo(true) }
-            }
-            ModeItem("VIDEO", sel == "VIDEO", { report("VIDEO", it) }) { engine.selectVideo(false) }
-            ModeItem("FOTO", sel == "FOTO", { report("FOTO", it) }) {
-                engine.depth = false
-                engine.changeMode(CamMode.PHOTO)
-            }
-            AnimatedVisibility(
-                visible = !inVideo,
-                enter = fadeIn() + expandHorizontally(spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow)),
-                exit = fadeOut() + shrinkHorizontally()
-            ) {
-                ModeItem("POTRET", sel == "POTRET", { report("POTRET", it) }) {
-                    val already = !inVideo && engine.depth
-                    if (!already) {
-                        if (engine.heic) engine.toggleFormat()
-                        engine.depth = true
-                        engine.changeMode(CamMode.PHOTO)
-                    }
-                    onPortrait(already)
+    }
+}
+
+/** Bar aperture/bokeh di bawah (seperti iOS): [X]  ƒ2.0 + skala garis  [reset]. Kiri = ƒ kecil = blur kuat. */
+@Composable
+private fun ApertureBar(engine: CameraEngine, onClose: () -> Unit) {
+    val f = 16f - 14.6f * engine.depthBlur
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 18.dp).height(52.dp)
+            .liquidGlass(RoundedCornerShape(50)).padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.bounceClick(onClick = onClose).size(40.dp), contentAlignment = Alignment.Center) {
+            Icon(Icons.Rounded.Close, null, tint = Color.White, modifier = Modifier.size(22.dp))
+        }
+        Column(
+            Modifier.weight(1f).fillMaxHeight(),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
+        ) {
+            Text("ƒ" + String.format(Locale.US, "%.1f", f), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            ApertureTicks(1f - engine.depthBlur) { engine.depthBlur = 1f - it }
+        }
+        Box(Modifier.bounceClick { engine.depthBlur = 0.7f }.size(40.dp), contentAlignment = Alignment.Center) {
+            Icon(Icons.Rounded.Refresh, null, tint = Color.White, modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
+@Composable
+private fun ApertureTicks(pos: Float, onPos: (Float) -> Unit) {
+    Canvas(
+        Modifier.fillMaxWidth().height(26.dp)
+            .pointerInput(Unit) { detectTapGestures { onPos((it.x / size.width).coerceIn(0f, 1f)) } }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, _ ->
+                    change.consume()
+                    onPos((change.position.x / size.width).coerceIn(0f, 1f))
                 }
             }
+    ) {
+        val n = 24
+        val cy = size.height / 2f
+        val tick = 4.dp.toPx()
+        for (i in 0..n) {
+            val x = size.width * i / n
+            drawLine(
+                Color.White.copy(alpha = 0.45f), Offset(x, cy - tick), Offset(x, cy + tick), strokeWidth = 1.2.dp.toPx()
+            )
         }
+        // titik bawaan (ƒ standar)
+        drawCircle(Color.White.copy(alpha = 0.6f), radius = 1.8.dp.toPx(), center = Offset(size.width * 0.3f, cy - tick - 4.dp.toPx()))
+        // garis kuning = nilai sekarang
+        val x = size.width * pos.coerceIn(0f, 1f)
+        drawLine(Yellow, Offset(x, cy - 9.dp.toPx()), Offset(x, cy + 9.dp.toPx()), strokeWidth = 2.dp.toPx())
     }
 }
 
