@@ -3,6 +3,8 @@ package com.jordi.jordicam2
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.media.ExifInterface
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -102,12 +104,32 @@ object Denoise {
         }
     }
 
+    /**
+     * Derajat putar yang tertulis di EXIF foto (0/90/180/270). Dipakai sebagai satu-satunya sumber kebenaran,
+     * jadi foto yang pikselnya sudah tegak dari HP tidak diputar dua kali (penyebab potret jadi lanskap).
+     */
+    fun exifRotation(jpeg: ByteArray): Int {
+        return try {
+            val o = ExifInterface(ByteArrayInputStream(jpeg))
+                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            when (o) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } catch (e: Throwable) {
+            0
+        }
+    }
+
     /** Untuk foto biasa (tanpa bokeh): decode, putar tegak, bersihkan, simpan lagi sebagai JPEG. */
-    fun jpeg(jpeg: ByteArray, orientation: Int): ByteArray? {
+    fun jpeg(jpeg: ByteArray): ByteArray? {
         val opts = BitmapFactory.Options().apply { inMutable = true }
         var bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return null
-        if (orientation != 0) {
-            val m = Matrix().apply { postRotate(orientation.toFloat()) }
+        val rotDeg = exifRotation(jpeg)
+        if (rotDeg != 0) {
+            val m = Matrix().apply { postRotate(rotDeg.toFloat()) }
             val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
             if (rot !== bmp) bmp.recycle()
             bmp = rot
