@@ -51,6 +51,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight   // ✅ FIX: import yang hilang
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -1015,7 +1016,7 @@ private fun ApertureBar(engine: CameraEngine, onClose: () -> Unit) {
             Icon(Icons.Rounded.Close, null, tint = Color.White, modifier = Modifier.size(22.dp))
         }
         Column(
-            Modifier.weight(1f).fillMaxHeight(),
+            Modifier.weight(1f).fillMaxHeight(),   // ✅ FIX: sekarang sudah ada import-nya
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
         ) {
             Text("ƒ" + String.format(Locale.US, "%.1f", f), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
