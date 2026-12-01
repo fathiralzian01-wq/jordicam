@@ -8,8 +8,16 @@ import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.SegmentationMask
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /** Pengaturan blur latar. (u, v) = posisi subjek 0..1 pada gambar tegak. */
@@ -17,13 +25,15 @@ class DepthParams(
     val u: Float,
     val v: Float,
     val blur: Float,   // 0..1
-    val area: Float,   // 0..1 (ukuran area yang tetap tajam)
+    val area: Float,   // 0..1 (ukuran area tajam, dipakai kalau AI tidak menemukan orang)
     val orientation: Int
 )
 
 /**
- * Blur latar belakang: area elips di sekitar subjek tetap tajam, sisanya diburamkan
- * dengan transisi halus. Dipakai untuk foto (preview memakai shader di CameraScreen).
+ * Blur latar belakang.
+ * 1) AI (ML Kit Selfie Segmentation, model ikut di dalam aplikasi, jalan offline) memisahkan orang
+ *    dari latar, jadi hanya latar yang diburamkan.
+ * 2) Kalau AI tidak menemukan orang, dipakai elips di sekitar titik yang dipilih.
  */
 object Bokeh {
 
@@ -46,37 +56,50 @@ object Bokeh {
         val w = base.width
         val h = base.height
 
-        // salinan buram: perkecil, blur, lalu besarkan lagi
+        // salinan kecil: dipakai untuk blur DAN untuk AI
         val sw = minOf(640, w)
         val sh = (h * sw.toFloat() / w).roundToInt().coerceAtLeast(1)
         val small = Bitmap.createScaledBitmap(base, sw, sh, true)
         val px = IntArray(sw * sh)
         small.getPixels(px, 0, sw, 0, 0, sw, sh)
+        val aiMask = personMask(small)          // null kalau tidak ada orang
         if (small !== base) small.recycle()
+
         boxBlur(px, sw, sh, maxOf(1, (p.blur * 0.03f * sw).roundToInt()))
         val blurSmall = Bitmap.createBitmap(px, sw, sh, Bitmap.Config.ARGB_8888)
         val blurred = Bitmap.createScaledBitmap(blurSmall, w, h, true)
         if (blurred !== blurSmall) blurSmall.recycle()
 
-        // topeng: tajam di tengah elips, buram di luar
-        val cx = p.u * w
-        val cy = p.v * h
-        val rx = w * (0.15f + 0.35f * p.area)
         val canvas = Canvas(base)
         val layer = canvas.saveLayer(0f, 0f, w.toFloat(), h.toFloat(), null)
         canvas.drawBitmap(blurred, 0f, 0f, null)
-        val grad = RadialGradient(
-            cx, cy, rx * 1.5f,
-            intArrayOf(0x00000000, 0x00000000, 0xFF000000.toInt()),
-            floatArrayOf(0f, 0.62f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        grad.setLocalMatrix(Matrix().apply { setScale(1f, 1.25f, cx, cy) })
-        val paint = Paint().apply {
-            shader = grad
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+
+        if (aiMask != null) {
+            // alpha topeng: 255 di latar (buram dipertahankan), 0 di orang (kembali tajam)
+            val paint = Paint().apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+                isFilterBitmap = true
+            }
+            canvas.drawBitmap(aiMask, null, RectF(0f, 0f, w.toFloat(), h.toFloat()), paint)
+            aiMask.recycle()
+        } else {
+            // cadangan: elips tajam di sekitar subjek
+            val cx = p.u * w
+            val cy = p.v * h
+            val rx = w * (0.15f + 0.35f * p.area)
+            val grad = RadialGradient(
+                cx, cy, rx * 1.5f,
+                intArrayOf(0x00000000, 0x00000000, 0xFF000000.toInt()),
+                floatArrayOf(0f, 0.62f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            grad.setLocalMatrix(Matrix().apply { setScale(1f, 1.25f, cx, cy) })
+            val paint = Paint().apply {
+                shader = grad
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            }
+            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
         }
-        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
         canvas.restoreToCount(layer)
         blurred.recycle()
 
@@ -84,6 +107,69 @@ object Bokeh {
         base.compress(Bitmap.CompressFormat.JPEG, 95, out)
         base.recycle()
         return out.toByteArray()
+    }
+
+    // ---------- AI: pisahkan orang dari latar ----------
+
+    private fun smooth(x: Float, e0: Float, e1: Float): Float {
+        val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    /** Mengembalikan bitmap topeng (alpha = seberapa "latar" sebuah piksel), atau null kalau tidak ada orang. */
+    private fun personMask(src: Bitmap): Bitmap? {
+        val segmenter = Segmentation.getClient(
+            SelfieSegmenterOptions.Builder()
+                .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+                .build()
+        )
+        try {
+            val ref = AtomicReference<SegmentationMask?>(null)
+            val latch = CountDownLatch(1)
+            segmenter.process(InputImage.fromBitmap(src, 0))
+                .addOnSuccessListener { ref.set(it); latch.countDown() }
+                .addOnFailureListener { latch.countDown() }
+            latch.await(12, TimeUnit.SECONDS)
+            val mask = ref.get() ?: return null
+            return maskToBitmap(mask)
+        } catch (e: Throwable) {
+            return null
+        } finally {
+            segmenter.close()
+        }
+    }
+
+    /** Ubah hasil AI menjadi bitmap topeng. Alpha 255 = latar (diburamkan), 0 = orang (tetap tajam). */
+    fun maskToBitmap(mask: SegmentationMask): Bitmap? {
+        try {
+            val mw = mask.width
+            val mh = mask.height
+            val n = mw * mh
+            val buf = mask.buffer
+            buf.rewind()
+            if (buf.remaining() < n * 4) return null
+
+            val conf = FloatArray(n)
+            var cover = 0
+            for (i in 0 until n) {
+                val c = buf.getFloat()
+                conf[i] = c
+                if (c > 0.5f) cover++
+            }
+            if (cover < n * 0.02f) return null   // tidak ada orang yang cukup jelas
+
+            val px = IntArray(n)
+            for (i in 0 until n) {
+                val fg = smooth(conf[i], 0.25f, 0.75f)
+                val a = ((1f - fg) * 255f).roundToInt().coerceIn(0, 255)
+                px[i] = (a shl 16) or (a shl 8) or a
+            }
+            boxBlur(px, mw, mh, 2)               // haluskan tepi
+            for (i in 0 until n) px[i] = (px[i] and 0xFF) shl 24
+            return Bitmap.createBitmap(px, mw, mh, Bitmap.Config.ARGB_8888)
+        } catch (e: Throwable) {
+            return null
+        }
     }
 
     // ---------- box blur 3x (hampir sama dengan gaussian) ----------
