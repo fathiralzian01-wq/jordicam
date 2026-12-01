@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
  *         bayangan lebih dalam, dan animasi tekan lebih kenyal.
  */
 @Immutable
-class GlassStyle(val liquid: Float = 0.6f)
+class GlassStyle(val liquid: Float = 0.6f, val dark: Float = 0.35f)
 
 val LocalGlass = compositionLocalOf { GlassStyle() }
 
@@ -30,15 +30,18 @@ val LocalGlass = compositionLocalOf { GlassStyle() }
  * Kaca ala iOS "Liquid Glass".
  * Lapisan: bayangan -> scrim gelap tipis (supaya teks tetap terbaca) -> isi kaca -> kilau cahaya di atas
  * -> pendar di bawah -> tepi bercahaya bergradasi.
+ * Kegelapan (hitam) kaca diatur lewat GlassStyle.dark; [darken] = false melewatkannya (dipakai lensa penanda mode).
  * [strength] mengalikan keburaman isi kaca (dipakai misalnya untuk lensa penanda mode yang aktif).
  */
-fun Modifier.liquidGlass(shape: Shape, strength: Float = 1f): Modifier = composed {
+fun Modifier.liquidGlass(shape: Shape, strength: Float = 1f, darken: Boolean = true): Modifier = composed {
     val l = LocalGlass.current.liquid.coerceIn(0f, 1f)
+    val d = LocalGlass.current.dark.coerceIn(0f, 1f)
     val s = strength.coerceAtLeast(0.2f)
 
     val fillTop = ((0.20f - 0.07f * l) * s).coerceIn(0f, 0.9f)
     val fillBottom = ((0.08f - 0.02f * l) * s).coerceIn(0f, 0.9f)
-    val scrim = (0.16f - 0.06f * l).coerceIn(0f, 1f)
+    // lapisan hitam di bawah kaca: 0 = bening, 1 = hampir hitam pekat
+    val scrim = if (darken) (0.04f + 0.78f * d).coerceIn(0f, 1f) else 0f
     val rim = (0.35f + 0.55f * l).coerceIn(0f, 1f)
     val rimWidth = (0.7f + 0.9f * l).dp
     val specular = (0.32f * l * s).coerceIn(0f, 0.6f)
