@@ -24,6 +24,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
@@ -132,6 +133,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
@@ -142,6 +151,21 @@ private val Yellow = Color(0xFFFFD60A)
 private val RecRed = Color(0xFFFF3B30)
 /** Warna area di luar preview (atas/bawah saat rasio 4:3 / 1:1). Makin besar angkanya makin terang. */
 private val BackdropGray = Color(0xFF4A4A50)
+
+/** Ukuran huruf tombol mode (FOTO / VIDEO / POTRET / CINEMATIC). Ubah angka ini kalau mau lebih besar/kecil. */
+private val ModeFont = 15.sp
+private val ModeHPad = 13.dp
+private val ModeVPad = 12.dp
+
+private fun liquidEnterTop(): EnterTransition =
+    fadeIn(tween(180)) +
+        scaleIn(spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessLow), initialScale = 0.78f, transformOrigin = TransformOrigin(0.5f, 0f)) +
+        slideInVertically(spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow)) { -it / 3 }
+
+private fun liquidExitTop(): ExitTransition =
+    fadeOut(tween(140)) +
+        scaleOut(tween(200), targetScale = 0.88f, transformOrigin = TransformOrigin(0.5f, 0f)) +
+        slideOutVertically(tween(220)) { -it / 3 }
 
 /** Skala + crop supaya preview mengisi view tanpa gepeng (dan mirror untuk kamera depan). */
 private fun applyTransform(tv: TextureView, pw: Int, ph: Int, front: Boolean) {
@@ -240,6 +264,13 @@ private fun syncDepth(tv: TextureView, e: CameraEngine, mask: Bitmap?) {
 
 @Composable
 fun CameraScreen(engine: CameraEngine) {
+    CompositionLocalProvider(LocalGlass provides GlassStyle(engine.glassLiquid)) {
+        CameraScreenContent(engine)
+    }
+}
+
+@Composable
+private fun CameraScreenContent(engine: CameraEngine) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val shutterFlash = remember { Animatable(0f) }
@@ -359,7 +390,7 @@ fun CameraScreen(engine: CameraEngine) {
         }
     }
 
-    Box(Modifier.fillMaxSize().background(BackdropGray)) {
+    Box(Modifier.fillMaxSize().background(lerp(BackdropGray, Color.Black, engine.backdropDark.coerceIn(0f, 1f)))) {
 
         // ---------- Preview ----------
         val targetRatio = if (video) engine.vratioEff.rh.toFloat() / engine.vratioEff.rw
@@ -501,12 +532,7 @@ fun CameraScreen(engine: CameraEngine) {
                     )
                 }
                 if (engine.hasFlash) {
-                    val icon = when (engine.flash) {
-                        FlashMode.OFF -> Icons.Rounded.FlashOff
-                        FlashMode.AUTO -> Icons.Rounded.FlashAuto
-                        FlashMode.ON -> Icons.Rounded.FlashOn
-                    }
-                    TopIcon(icon, engine.flash != FlashMode.OFF) { engine.cycleFlash() }
+                    TopGlyph(engine.flash != FlashMode.OFF, { engine.cycleFlash() }) { t -> FlashIcon(t, engine.flash, 24.dp) }
                 }
                 if (video) RatioChip(
                     if (video) engine.vratio.label else if (engine.aspect169) "16:9" else "4:3",
@@ -514,7 +540,7 @@ fun CameraScreen(engine: CameraEngine) {
                 ) { if (video) engine.cycleRatio() else engine.toggleAspect() }
                 if (video) {
                     Box(
-                        Modifier.bounceClick { showQuality = !showQuality }.glass(RoundedCornerShape(50))
+                        Modifier.bounceClick { showQuality = !showQuality }.liquidGlass(RoundedCornerShape(50))
                             .padding(horizontal = 16.dp, vertical = 8.dp)
                     ) {
                         Text(
@@ -528,10 +554,10 @@ fun CameraScreen(engine: CameraEngine) {
                         )
                     }
                 } else {
-                    TopIcon(if (engine.live) Icons.Rounded.MotionPhotosOn else Icons.Rounded.MotionPhotosOff, engine.live) { engine.toggleLive() }
+                    TopGlyph(engine.live, { engine.toggleLive() }) { t -> LiveIcon(t, engine.live, 24.dp) }
                     if (engine.nightOk) TopIcon(Icons.Rounded.Bedtime, engine.night) { engine.toggleNight() }
-                    if (engine.timer > 0) TopIcon(Icons.Rounded.Timer, true) { engine.cycleTimer() }
-                    if (engine.ev != 0) TopIcon(Icons.Rounded.Exposure, true) { showEv = !showEv; showDepth = false }
+                    if (engine.timer > 0) TopGlyph(true, { engine.cycleTimer() }) { t -> TimerIcon(t, 24.dp) }
+                    if (engine.ev != 0) TopGlyph(true, { showEv = !showEv; showDepth = false }) { t -> ExposureIcon(t, 24.dp) }
                 }
             }
         }
@@ -555,8 +581,8 @@ fun CameraScreen(engine: CameraEngine) {
         AnimatedVisibility(
             visible = showDepth && !showPanel && !video,
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp, start = 16.dp, end = 16.dp),
-            enter = fadeIn() + slideInVertically { -it / 2 },
-            exit = fadeOut() + slideOutVertically { -it / 2 }
+            enter = liquidEnterTop(),
+            exit = liquidExitTop()
         ) {
             DepthPanel(engine) { showDepth = false }
         }
@@ -565,8 +591,8 @@ fun CameraScreen(engine: CameraEngine) {
         AnimatedVisibility(
             visible = showPro && engine.pro && !showPanel && !video,
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp, start = 16.dp, end = 16.dp),
-            enter = fadeIn() + slideInVertically { -it / 2 },
-            exit = fadeOut() + slideOutVertically { -it / 2 }
+            enter = liquidEnterTop(),
+            exit = liquidExitTop()
         ) {
             ProPanel(engine) { showPro = false }
         }
@@ -575,11 +601,11 @@ fun CameraScreen(engine: CameraEngine) {
         AnimatedVisibility(
             visible = showEv && !showPanel,
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 70.dp, start = 24.dp, end = 24.dp),
-            enter = fadeIn() + slideInVertically { -it / 2 },
-            exit = fadeOut() + slideOutVertically { -it / 2 }
+            enter = liquidEnterTop(),
+            exit = liquidExitTop()
         ) {
             Row(
-                Modifier.fillMaxWidth().glass(RoundedCornerShape(50)).padding(horizontal = 18.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth().liquidGlass(RoundedCornerShape(50)).padding(horizontal = 18.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Slider(
@@ -603,11 +629,11 @@ fun CameraScreen(engine: CameraEngine) {
         AnimatedVisibility(
             visible = showQuality && video && !engine.recording,
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp),
-            enter = fadeIn() + slideInVertically { -it / 2 },
-            exit = fadeOut() + slideOutVertically { -it / 2 }
+            enter = liquidEnterTop(),
+            exit = liquidExitTop()
         ) {
             Column(
-                Modifier.glass(RoundedCornerShape(26.dp), 1.3f).padding(14.dp),
+                Modifier.liquidGlass(RoundedCornerShape(26.dp), 1.3f).padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -707,7 +733,7 @@ fun CameraScreen(engine: CameraEngine) {
                 }
                 Spacer(Modifier.height(36.dp))
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 32.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -722,11 +748,8 @@ fun CameraScreen(engine: CameraEngine) {
                     }
                     ModeCapsule(engine, onPortrait = { already -> showDepth = if (already) !showDepth else true; showEv = false })
                     val flipRot by animateFloatAsState(if (engine.front) 180f else 0f, tween(450), label = "flipRot")
-                    Box(Modifier.size(46.dp).bounceClick { engine.flip() }, contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.Rounded.Cameraswitch, null, tint = Color.White,
-                            modifier = Modifier.size(28.dp).graphicsLayer { rotationZ = flipRot }
-                        )
+                    Box(Modifier.bounceClick { engine.flip() }.size(46.dp).liquidGlass(CircleShape), contentAlignment = Alignment.Center) {
+                        Box(Modifier.graphicsLayer { rotationZ = flipRot }) { FlipIcon(Color.White, 28.dp) }
                     }
                 }
             }
@@ -736,10 +759,11 @@ fun CameraScreen(engine: CameraEngine) {
         AnimatedVisibility(
             visible = showPanel,
             modifier = Modifier.align(Alignment.BottomCenter),
-            enter = fadeIn(tween(220)) +
-                slideInVertically(tween(380, easing = CubicBezierEasing(0.2f, 0.9f, 0.25f, 1f))) { it / 2 } +
-                scaleIn(tween(380, easing = CubicBezierEasing(0.2f, 0.9f, 0.25f, 1f)), initialScale = 0.94f, transformOrigin = TransformOrigin(0.5f, 1f)),
-            exit = fadeOut(tween(160)) + slideOutVertically(tween(240)) { it / 2 }
+            enter = fadeIn(tween(200)) +
+                slideInVertically(spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessLow)) { it / 2 } +
+                scaleIn(spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessLow), initialScale = 0.86f, transformOrigin = TransformOrigin(0.5f, 1f)),
+            exit = fadeOut(tween(160)) + scaleOut(tween(220), targetScale = 0.92f, transformOrigin = TransformOrigin(0.5f, 1f)) +
+                slideOutVertically(tween(240)) { it / 2 }
         ) {
             SettingsPanel(
                 engine = engine,
@@ -783,6 +807,12 @@ private fun TopIcon(icon: ImageVector, active: Boolean, onClick: () -> Unit) {
     )
 }
 
+@Composable
+private fun TopGlyph(active: Boolean, onClick: () -> Unit, content: @Composable (Color) -> Unit) {
+    val tint by animateColorAsState(if (active) Yellow else Color.White, label = "topGlyph")
+    Box(Modifier.bounceClick(onClick = onClick).size(32.dp), contentAlignment = Alignment.Center) { content(tint) }
+}
+
 /** Chip rasio di bar atas: ketuk untuk ganti rasio (foto: 4:3/16:9, video: 16:9/4:3/1:1). */
 @Composable
 private fun RatioChip(label: String, active: Boolean, onClick: () -> Unit) {
@@ -798,7 +828,7 @@ private fun RatioChip(label: String, active: Boolean, onClick: () -> Unit) {
 @Composable
 private fun GlassCircle(size: Dp, onClick: () -> Unit, content: @Composable () -> Unit) {
     Box(
-        Modifier.bounceClick(onClick = onClick).size(size).glass(CircleShape),
+        Modifier.bounceClick(onClick = onClick).size(size).liquidGlass(CircleShape),
         contentAlignment = Alignment.Center
     ) { content() }
 }
@@ -845,7 +875,7 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress
     if (presets.size < 2) return
     val activeIdx = presets.indexOfLast { it <= engine.zoom + 0.02f }.coerceAtLeast(0)
     Row(
-        modifier.clip(RoundedCornerShape(50)).background(Color.Black.copy(alpha = 0.2f)).padding(3.dp).animateContentSize(),
+        modifier.liquidGlass(RoundedCornerShape(50)).padding(3.dp).animateContentSize(),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -876,25 +906,53 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress
 }
 
 @Composable
-private fun ModeItem(label: String, sel: Boolean, onClick: () -> Unit) {
-    val bg by animateColorAsState(if (sel) Color.Black.copy(alpha = 0.55f) else Color.Transparent, label = "modeBg")
+private fun ModeItem(label: String, sel: Boolean, onPlaced: (LayoutCoordinates) -> Unit, onClick: () -> Unit) {
     val fg by animateColorAsState(if (sel) Yellow else Color.White, label = "modeFg")
     Box(
-        Modifier.bounceClick(onClick = onClick).clip(RoundedCornerShape(50)).background(bg)
-            .widthIn(min = 62.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+        Modifier.onGloballyPositioned(onPlaced).bounceClick(onClick = onClick)
+            .widthIn(min = 66.dp).padding(horizontal = ModeHPad, vertical = ModeVPad),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp)
+        Text(label, color = fg, fontSize = ModeFont, fontWeight = FontWeight.Bold, letterSpacing = 0.3.sp)
     }
 }
 
-/** Urutan seperti iPhone: CINEMATIC muncul di kiri VIDEO saat di mode video, POTRET muncul di kanan FOTO saat di mode foto. */
+/**
+ * Bar mode ala iOS: satu "lensa" kaca yang meluncur dan melar mengikuti mode yang dipilih.
+ * Urutan seperti iPhone: CINEMATIC muncul di kiri VIDEO saat di mode video, POTRET muncul di kanan FOTO saat di mode foto.
+ */
 @Composable
 private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit) {
     val inVideo = engine.mode == CamMode.VIDEO
-    Row(
-        Modifier.clip(RoundedCornerShape(50)).background(Color.Black.copy(alpha = 0.38f)).padding(3.dp)
+    val l = LocalGlass.current.liquid
+    val sel = when {
+        inVideo && engine.vkind == VideoKind.CINEMATIC -> "CINEMATIC"
+        inVideo -> "VIDEO"
+        engine.depth -> "POTRET"
+        else -> "FOTO"
+    }
+    val xs = remember { mutableStateMapOf<String, Float>() }
+    val ws = remember { mutableStateMapOf<String, Float>() }
+    val hs = remember { mutableStateMapOf<String, Float>() }
+    var originX by remember { mutableStateOf(0f) }
+    fun report(key: String, c: LayoutCoordinates) {
+        val x = c.positionInRoot().x
+        val w = c.size.width.toFloat()
+        val h = c.size.height.toFloat()
+        if (xs[key] != x) xs[key] = x
+        if (ws[key] != w) ws[key] = w
+        if (hs[key] != h) hs[key] = h
+    }
+    val spec = spring<Float>(dampingRatio = 0.80f - 0.32f * l, stiffness = 300f)
+    val lensX by animateFloatAsState(((xs[sel] ?: 0f) - originX), spec, label = "lensX")
+    val lensW by animateFloatAsState(ws[sel] ?: 0f, spec, label = "lensW")
+    val lensH = hs[sel] ?: 0f
+    val dens = LocalDensity.current
+
+    Box(
+        Modifier.liquidGlass(RoundedCornerShape(50)).padding(4.dp)
             .animateContentSize()
+            .onGloballyPositioned { val x = it.positionInRoot().x; if (originX != x) originX = x }
             .pointerInput(Unit) {
                 var acc = 0f
                 detectHorizontalDragGestures(onDragEnd = { acc = 0f }) { _, d ->
@@ -902,34 +960,43 @@ private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit) {
                     if (acc < -40f) { engine.depth = false; engine.changeMode(CamMode.PHOTO); acc = 0f }
                     else if (acc > 40f) { engine.selectVideo(false); acc = 0f }
                 }
-            },
-        verticalAlignment = Alignment.CenterVertically
+            }
     ) {
-        AnimatedVisibility(
-            visible = inVideo,
-            enter = fadeIn() + expandHorizontally(),
-            exit = fadeOut() + shrinkHorizontally()
-        ) {
-            ModeItem("CINEMATIC", inVideo && engine.vkind == VideoKind.CINEMATIC) { engine.selectVideo(true) }
+        if (lensW > 1f && lensH > 1f) {
+            Box(
+                Modifier.align(Alignment.CenterStart)
+                    .offset { IntOffset(lensX.roundToInt(), 0) }
+                    .size(with(dens) { lensW.toDp() }, with(dens) { lensH.toDp() })
+                    .liquidGlass(RoundedCornerShape(50), 2.4f)
+            )
         }
-        ModeItem("VIDEO", inVideo && engine.vkind != VideoKind.CINEMATIC) { engine.selectVideo(false) }
-        ModeItem("FOTO", !inVideo && !engine.depth) {
-            engine.depth = false
-            engine.changeMode(CamMode.PHOTO)
-        }
-        AnimatedVisibility(
-            visible = !inVideo,
-            enter = fadeIn() + expandHorizontally(),
-            exit = fadeOut() + shrinkHorizontally()
-        ) {
-            ModeItem("POTRET", !inVideo && engine.depth) {
-                val already = !inVideo && engine.depth
-                if (!already) {
-                    if (engine.heic) engine.toggleFormat()
-                    engine.depth = true
-                    engine.changeMode(CamMode.PHOTO)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            AnimatedVisibility(
+                visible = inVideo,
+                enter = fadeIn() + expandHorizontally(spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow)),
+                exit = fadeOut() + shrinkHorizontally()
+            ) {
+                ModeItem("CINEMATIC", sel == "CINEMATIC", { report("CINEMATIC", it) }) { engine.selectVideo(true) }
+            }
+            ModeItem("VIDEO", sel == "VIDEO", { report("VIDEO", it) }) { engine.selectVideo(false) }
+            ModeItem("FOTO", sel == "FOTO", { report("FOTO", it) }) {
+                engine.depth = false
+                engine.changeMode(CamMode.PHOTO)
+            }
+            AnimatedVisibility(
+                visible = !inVideo,
+                enter = fadeIn() + expandHorizontally(spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow)),
+                exit = fadeOut() + shrinkHorizontally()
+            ) {
+                ModeItem("POTRET", sel == "POTRET", { report("POTRET", it) }) {
+                    val already = !inVideo && engine.depth
+                    if (!already) {
+                        if (engine.heic) engine.toggleFormat()
+                        engine.depth = true
+                        engine.changeMode(CamMode.PHOTO)
+                    }
+                    onPortrait(already)
                 }
-                onPortrait(already)
             }
         }
     }
@@ -1003,42 +1070,33 @@ private fun SettingsPanel(
     val tiles: List<@Composable () -> Unit> = listOf(
         {
             Tile("FLASH", engine.flash != FlashMode.OFF, engine.hasFlash, { engine.cycleFlash() }) { tint ->
-                Icon(
-                    when (engine.flash) {
-                        FlashMode.OFF -> Icons.Rounded.FlashOff
-                        FlashMode.AUTO -> Icons.Rounded.FlashAuto
-                        FlashMode.ON -> Icons.Rounded.FlashOn
-                    }, null, tint = tint, modifier = Modifier.size(28.dp)
-                )
+                FlashIcon(tint, engine.flash, 28.dp)
             }
         },
         {
             Tile("DEPTH", engine.depth, !video && !engine.heic, onDepth) { tint ->
-                Icon(Icons.Rounded.BlurOn, null, tint = tint, modifier = Modifier.size(28.dp))
+                DepthIcon(tint, 28.dp)
             }
         },
         {
             Tile("LIVE", engine.live, !video, { engine.toggleLive() }) { tint ->
-                Icon(
-                    if (engine.live) Icons.Rounded.MotionPhotosOn else Icons.Rounded.MotionPhotosOff,
-                    null, tint = tint, modifier = Modifier.size(28.dp)
-                )
+                LiveIcon(tint, engine.live, 28.dp)
             }
         },
         {
             Tile("TIMER", engine.timer > 0, true, { engine.cycleTimer() }) { tint ->
                 if (engine.timer > 0) Text("${engine.timer}s", color = tint, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                else Icon(Icons.Rounded.TimerOff, null, tint = tint, modifier = Modifier.size(28.dp))
+                else TimerIcon(tint, 28.dp)
             }
         },
         {
             Tile("EXPOSURE", engine.ev != 0, engine.evMax > engine.evMin, onExposure) { tint ->
-                Icon(Icons.Rounded.Exposure, null, tint = tint, modifier = Modifier.size(28.dp))
+                ExposureIcon(tint, 28.dp)
             }
         },
         {
             Tile("STYLES", engine.styleIdx != 0, engine.effects.size > 1, { engine.cycleStyle() }) { tint ->
-                Icon(Icons.Rounded.Palette, null, tint = tint, modifier = Modifier.size(28.dp))
+                StylesIcon(tint, 28.dp)
             }
         },
         {
@@ -1059,12 +1117,12 @@ private fun SettingsPanel(
         },
         {
             Tile("GRID", engine.grid, true, { engine.grid = !engine.grid }) { tint ->
-                Icon(Icons.Rounded.GridOn, null, tint = tint, modifier = Modifier.size(26.dp))
+                GridIcon(tint, 28.dp)
             }
         },
         {
             Tile("LEVEL", engine.level, true, { engine.level = !engine.level }) { tint ->
-                Icon(Icons.Rounded.Straighten, null, tint = tint, modifier = Modifier.size(28.dp))
+                LevelIcon(tint, 28.dp)
             }
         },
         {
@@ -1091,7 +1149,7 @@ private fun SettingsPanel(
         },
         {
             Tile("HDR", engine.hdr, !video && !engine.heic && !engine.pro, { engine.toggleHdr() }) { tint ->
-                Icon(Icons.Rounded.HdrOn, null, tint = tint, modifier = Modifier.size(28.dp))
+                HdrBadge(tint, 26.dp)
             }
         },
         {
@@ -1108,7 +1166,7 @@ private fun SettingsPanel(
 
     Column(
         Modifier.fillMaxWidth().navigationBarsPadding().padding(10.dp)
-            .glass(RoundedCornerShape(40.dp), 1.6f)
+            .liquidGlass(RoundedCornerShape(40.dp), 1.6f)
             .padding(horizontal = 10.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -1141,28 +1199,46 @@ private fun SettingsPanel(
                 }
             }
             Spacer(Modifier.height(16.dp))
+            LookSlider("Liquid glass", engine.glassLiquid, { engine.glassLiquid = it }) { engine.saveLook() }
+            LookSlider("Latar rasio (abu → hitam)", engine.backdropDark, { engine.backdropDark = it }) { engine.saveLook() }
+            Spacer(Modifier.height(8.dp))
             SmallChip("✎  Nama watermark: " + engine.watermarkName.ifBlank { "JordiCam" }, false, true, onWatermarkEdit)
             Spacer(Modifier.height(6.dp))
         }
     }
 }
 
-/** Efek tekan: tombol mengecil lalu memantul kembali. */
+@Composable
+private fun LookSlider(title: String, value: Float, onChange: (Float) -> Unit, onDone: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text("${(value * 100).roundToInt()}%", color = Yellow, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        }
+        Slider(
+            value = value, onValueChange = onChange, onValueChangeFinished = onDone,
+            colors = SliderDefaults.colors(
+                thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+            )
+        )
+    }
+}
+
+/** Efek tekan "liquid": tombol melebar-memipih saat ditekan lalu memantul kenyal. Kekenyalan ikut pengaturan liquid glass. */
 private fun Modifier.bounceClick(
     enabled: Boolean = true,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ): Modifier = composed {
     var pressed by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(
-        if (pressed) 0.86f else 1f,
-        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
-        label = "bounce"
-    )
+    val l = LocalGlass.current.liquid
+    val sp = spring<Float>(dampingRatio = 0.72f - 0.34f * l, stiffness = 1500f - 800f * l)
+    val sx by animateFloatAsState(if (pressed) 0.90f + 0.12f * l else 1f, sp, label = "bx")
+    val sy by animateFloatAsState(if (pressed) 0.88f else 1f, sp, label = "by")
     val click by rememberUpdatedState(onClick)
     val longClick by rememberUpdatedState(onLongClick)
     this
-        .graphicsLayer { scaleX = scale; scaleY = scale }
+        .graphicsLayer { scaleX = sx; scaleY = sy }
         .pointerInput(enabled, onLongClick != null) {
             detectTapGestures(
                 onPress = {
@@ -1197,8 +1273,7 @@ private fun Tile(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            Modifier.size(64.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.16f))
-                .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+            Modifier.size(64.dp).liquidGlass(CircleShape),
             contentAlignment = Alignment.Center
         ) { content(tint) }
         Spacer(Modifier.height(8.dp))
@@ -1232,7 +1307,7 @@ private fun ProPanel(engine: CameraEngine, onClose: () -> Unit) {
         thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color.White.copy(alpha = 0.3f)
     )
     Column(
-        Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp), 1.5f).padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().liquidGlass(RoundedCornerShape(28.dp), 1.5f).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -1291,7 +1366,7 @@ private fun DepthPanel(engine: CameraEngine, onClose: () -> Unit) {
         thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color.White.copy(alpha = 0.3f)
     )
     Column(
-        Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp), 1.5f).padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().liquidGlass(RoundedCornerShape(28.dp), 1.5f).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
