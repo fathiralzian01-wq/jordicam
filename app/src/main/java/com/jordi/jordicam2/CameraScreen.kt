@@ -1052,7 +1052,7 @@ private fun ProPanel(engine: CameraEngine, onClose: () -> Unit) {
             val hi = ln(engine.isoMax.toFloat()).coerceAtLeast(lo + 0.01f)
             Slider(
                 value = ln(engine.proIso.toFloat()).coerceIn(lo, hi),
-                onValueChange = { engine.setProIso(exp(it).roundToInt()) },
+                onValueChange = { engine.updateProIso(exp(it).roundToInt()) },
                 valueRange = lo..hi, modifier = Modifier.weight(1f), colors = ys
             )
         }
@@ -1062,24 +1062,24 @@ private fun ProPanel(engine: CameraEngine, onClose: () -> Unit) {
             val hi = ln(engine.expMaxNs.toFloat()).coerceAtLeast(lo + 0.01f)
             Slider(
                 value = ln(engine.proShutterNs.toFloat()).coerceIn(lo, hi),
-                onValueChange = { engine.setProShutter(exp(it).toLong()) },
+                onValueChange = { engine.updateProShutter(exp(it).toLong()) },
                 valueRange = lo..hi, modifier = Modifier.weight(1f), colors = ys
             )
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(78.dp)) {
-                SmallChip(if (engine.proMf) "MF" else "AF", engine.proMf, engine.minFocusDist > 0f) { engine.setProMf(!engine.proMf) }
+                SmallChip(if (engine.proMf) "MF" else "AF", engine.proMf, engine.minFocusDist > 0f) { engine.updateProMf(!engine.proMf) }
             }
             Slider(
                 value = engine.proFocus.coerceIn(0f, engine.minFocusDist.coerceAtLeast(0.01f)),
-                onValueChange = { engine.setProFocus(it) },
+                onValueChange = { engine.updateProFocus(it) },
                 valueRange = 0f..engine.minFocusDist.coerceAtLeast(0.01f),
                 enabled = engine.proMf, modifier = Modifier.weight(1f), colors = ys
             )
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             WB_LABELS.forEachIndexed { i, label ->
-                SmallChip(label, i == engine.proWb, WB_MODES[i] in engine.wbAvail) { engine.setProWb(i) }
+                SmallChip(label, i == engine.proWb, WB_MODES[i] in engine.wbAvail) { engine.updateProWb(i) }
             }
         }
         Text(
