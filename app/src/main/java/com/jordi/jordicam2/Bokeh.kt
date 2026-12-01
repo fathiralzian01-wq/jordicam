@@ -59,6 +59,9 @@ object Bokeh {
         val w = base.width
         val h = base.height
 
+        // bersihkan bintik warna dulu, supaya AI dan blur bekerja di gambar yang bersih
+        try { Denoise.chroma(base) } catch (e: Throwable) { }
+
         // salinan kecil: dipakai untuk blur DAN untuk AI
         val sw = minOf(800, w)
         val sh = (h * sw.toFloat() / w).roundToInt().coerceAtLeast(1)
@@ -328,7 +331,7 @@ object Bokeh {
 
     // ---------- box blur 3x (hampir sama dengan gaussian) ----------
 
-    private fun boxBlur(px: IntArray, w: Int, h: Int, r: Int) {
+    internal fun boxBlur(px: IntArray, w: Int, h: Int, r: Int) {
         val tmp = IntArray(px.size)
         repeat(3) {
             blurH(px, tmp, w, h, r)
