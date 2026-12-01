@@ -301,11 +301,11 @@ class CameraEngine(private val context: Context) {
     fun toggleStab() { stab = !stab; requestRepeat() }
 
     fun togglePro() { if (!proOk) return; pro = !pro; requestRepeat() }
-    fun setProIso(v: Int) { proIso = v.coerceIn(isoMin, isoMax); requestRepeat() }
-    fun setProShutter(ns: Long) { proShutterNs = ns.coerceIn(expMinNs, expMaxNs); requestRepeat() }
-    fun setProMf(on: Boolean) { proMf = on && minFocusDist > 0f; requestRepeat() }
-    fun setProFocus(d: Float) { proFocus = d.coerceIn(0f, minFocusDist); requestRepeat() }
-    fun setProWb(i: Int) { proWb = i; requestRepeat() }
+    fun updateProIso(v: Int) { proIso = v.coerceIn(isoMin, isoMax); requestRepeat() }
+    fun updateProShutter(ns: Long) { proShutterNs = ns.coerceIn(expMinNs, expMaxNs); requestRepeat() }
+    fun updateProMf(on: Boolean) { proMf = on && minFocusDist > 0f; requestRepeat() }
+    fun updateProFocus(d: Float) { proFocus = d.coerceIn(0f, minFocusDist); requestRepeat() }
+    fun updateProWb(i: Int) { proWb = i; requestRepeat() }
 
     fun changeKind(k: VideoKind) {
         if (recording || k == vkind) return
