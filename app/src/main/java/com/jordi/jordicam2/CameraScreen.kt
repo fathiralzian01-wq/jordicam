@@ -162,6 +162,16 @@ private fun liquidEnterTop(): EnterTransition =
         scaleIn(spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessLow), initialScale = 0.78f, transformOrigin = TransformOrigin(0.5f, 0f)) +
         slideInVertically(spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow)) { -it / 3 }
 
+private fun liquidEnterBottom(): EnterTransition =
+    fadeIn(tween(180)) +
+        scaleIn(spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessLow), initialScale = 0.82f, transformOrigin = TransformOrigin(0.5f, 1f)) +
+        slideInVertically(spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow)) { it / 3 }
+
+private fun liquidExitBottom(): ExitTransition =
+    fadeOut(tween(140)) +
+        scaleOut(tween(200), targetScale = 0.9f, transformOrigin = TransformOrigin(0.5f, 1f)) +
+        slideOutVertically(tween(220)) { it / 3 }
+
 private fun liquidExitTop(): ExitTransition =
     fadeOut(tween(140)) +
         scaleOut(tween(200), targetScale = 0.88f, transformOrigin = TransformOrigin(0.5f, 0f)) +
@@ -264,7 +274,7 @@ private fun syncDepth(tv: TextureView, e: CameraEngine, mask: Bitmap?) {
 
 @Composable
 fun CameraScreen(engine: CameraEngine) {
-    CompositionLocalProvider(LocalGlass provides GlassStyle(engine.glassLiquid)) {
+    CompositionLocalProvider(LocalGlass provides GlassStyle(engine.glassLiquid, engine.glassDark)) {
         CameraScreenContent(engine)
     }
 }
@@ -291,6 +301,15 @@ private fun CameraScreenContent(engine: CameraEngine) {
     val textureHolder = remember { arrayOfNulls<TextureView>(1) }
     val video = engine.mode == CamMode.VIDEO
     val fullVideo = video && engine.vratioEff == VideoRatio.R169
+    // tinggi panel yang menempel di atas tombol rana (zoom ikut naik supaya tidak tertimpa)
+    val dockH = when {
+        showDepth && !video -> 200.dp
+        showPro && engine.pro && !video -> 230.dp
+        showQuality && video && !engine.recording -> 190.dp
+        showEv -> 112.dp
+        else -> 0.dp
+    }
+    val dockLift by animateDpAsState(dockH, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessLow), label = "dockLift")
 
     fun closeOverlays() { showPanel = false; showEv = false; showQuality = false; showDial = false; showPro = false }
 
@@ -318,6 +337,8 @@ private fun CameraScreenContent(engine: CameraEngine) {
         }
     }
     LaunchedEffect(engine.front) { zoomTarget = 1f }
+    // di mode video, slider eksposur langsung muncul di bawah (ketuk preview untuk menyembunyikan)
+    LaunchedEffect(video) { showEv = video; showQuality = false }
     // histogram langsung: ambil gambar kecil dari preview beberapa kali per detik
     LaunchedEffect(engine.histo) {
         if (!engine.histo) { histoBins = null; return@LaunchedEffect }
@@ -491,14 +512,14 @@ private fun CameraScreenContent(engine: CameraEngine) {
                     zoomMin = engine.zoomMin,
                     zoomMax = engine.zoomMax,
                     onZoom = { zoomJob[0]?.cancel(); zoomTarget = it },
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (fullVideo) 248.dp else 0.dp)
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (if (fullVideo) 248.dp else 0.dp) + dockLift)
                 )
             } else {
                 ZoomBar(
                     engine = engine,
                     onPreset = { zoomTo(it) },
                     onLongPress = { showDial = true },
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (fullVideo) 262.dp else 20.dp)
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (if (fullVideo) 262.dp else 20.dp) + dockLift)
                 )
             }
         }
@@ -577,105 +598,6 @@ private fun CameraScreenContent(engine: CameraEngine) {
             )
         }
 
-        // ---------- Panel blur latar ----------
-        AnimatedVisibility(
-            visible = showDepth && !showPanel && !video,
-            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp, start = 16.dp, end = 16.dp),
-            enter = liquidEnterTop(),
-            exit = liquidExitTop()
-        ) {
-            DepthPanel(engine) { showDepth = false }
-        }
-
-        // ---------- Panel Pro manual ----------
-        AnimatedVisibility(
-            visible = showPro && engine.pro && !showPanel && !video,
-            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp, start = 16.dp, end = 16.dp),
-            enter = liquidEnterTop(),
-            exit = liquidExitTop()
-        ) {
-            ProPanel(engine) { showPro = false }
-        }
-
-        // ---------- Slider exposure ----------
-        AnimatedVisibility(
-            visible = showEv && !showPanel,
-            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 70.dp, start = 24.dp, end = 24.dp),
-            enter = liquidEnterTop(),
-            exit = liquidExitTop()
-        ) {
-            Row(
-                Modifier.fillMaxWidth().liquidGlass(RoundedCornerShape(50)).padding(horizontal = 18.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Slider(
-                    value = engine.ev.toFloat(),
-                    onValueChange = { engine.changeEv(it.roundToInt()) },
-                    valueRange = engine.evMin.toFloat()..engine.evMax.toFloat().coerceAtLeast(engine.evMin + 1f),
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                    )
-                )
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    String.format(Locale.US, "%+.1f", engine.ev * engine.evStep),
-                    color = if (engine.ev != 0) Yellow else Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold
-                )
-            }
-        }
-
-        // ---------- Panel resolusi & fps (video) ----------
-        AnimatedVisibility(
-            visible = showQuality && video && !engine.recording,
-            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp),
-            enter = liquidEnterTop(),
-            exit = liquidExitTop()
-        ) {
-            Column(
-                Modifier.liquidGlass(RoundedCornerShape(26.dp), 1.3f).padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Chip("NORMAL", engine.vkind == VideoKind.NORMAL, true) { engine.changeKind(VideoKind.NORMAL) }
-                    Chip("SLO-MO", engine.vkind == VideoKind.SLOMO, engine.slomoOptions.isNotEmpty()) { engine.changeKind(VideoKind.SLOMO) }
-                    Chip("LAPSE", engine.vkind == VideoKind.TIMELAPSE, true) { engine.changeKind(VideoKind.TIMELAPSE) }
-                }
-                if (engine.vkind == VideoKind.SLOMO) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        engine.slomoOptions.forEach { f ->
-                            Chip("$f fps", f == engine.slomoFps, true) { engine.changeSlomo(f) }
-                        }
-                    }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Res.values().forEach { r ->
-                            Chip(r.label, r == engine.res, engine.caps.any { it.first == r }) { engine.changeRes(r) }
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        VideoRatio.values().forEach { vr ->
-                            Chip(vr.label, vr == engine.vratio, engine.ratioAvailable(vr)) { engine.changeRatio(vr) }
-                        }
-                    }
-                    if (engine.vkind == VideoKind.TIMELAPSE) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(2, 4, 10, 30, 60).forEach { sp ->
-                                Chip("${sp}×", sp == engine.lapseSpeed, true) { engine.changeLapse(sp) }
-                            }
-                        }
-                    } else if (engine.vkind == VideoKind.NORMAL) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(30, 60).forEach { f ->
-                                Chip("$f fps", f == engine.fps, (engine.res to f) in engine.caps) { engine.changeFps(f) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         // ---------- Kontrol bawah ----------
         AnimatedVisibility(
             visible = !showPanel,
@@ -686,6 +608,22 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                // ---------- Panel yang menempel di atas tombol rana ----------
+                AnimatedVisibility(visible = showDepth && !video, enter = liquidEnterBottom(), exit = liquidExitBottom()) {
+                    Column { DepthPanel(engine) { showDepth = false }; Spacer(Modifier.height(14.dp)) }
+                }
+                AnimatedVisibility(visible = showPro && engine.pro && !video, enter = liquidEnterBottom(), exit = liquidExitBottom()) {
+                    Column { ProPanel(engine) { showPro = false }; Spacer(Modifier.height(14.dp)) }
+                }
+                AnimatedVisibility(visible = showQuality && video && !engine.recording, enter = liquidEnterBottom(), exit = liquidExitBottom()) {
+                    Column { QualityPanel(engine); Spacer(Modifier.height(14.dp)) }
+                }
+                AnimatedVisibility(visible = showEv && engine.evMax > engine.evMin, enter = liquidEnterBottom(), exit = liquidExitBottom()) {
+                    Column {
+                        EvPanel(engine, video) { showQuality = !showQuality }
+                        Spacer(Modifier.height(14.dp))
+                    }
+                }
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 32.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -967,7 +905,7 @@ private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit) {
                 Modifier.align(Alignment.CenterStart)
                     .offset { IntOffset(lensX.roundToInt(), 0) }
                     .size(with(dens) { lensW.toDp() }, with(dens) { lensH.toDp() })
-                    .liquidGlass(RoundedCornerShape(50), 2.4f)
+                    .liquidGlass(RoundedCornerShape(50), 2.4f, false)
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1200,6 +1138,7 @@ private fun SettingsPanel(
             }
             Spacer(Modifier.height(16.dp))
             LookSlider("Liquid glass", engine.glassLiquid, { engine.glassLiquid = it }) { engine.saveLook() }
+            LookSlider("Kegelapan kaca (hitam)", engine.glassDark, { engine.glassDark = it }) { engine.saveLook() }
             LookSlider("Latar rasio (abu → hitam)", engine.backdropDark, { engine.backdropDark = it }) { engine.saveLook() }
             Spacer(Modifier.height(8.dp))
             SmallChip("✎  Nama watermark: " + engine.watermarkName.ifBlank { "JordiCam" }, false, true, onWatermarkEdit)
@@ -1307,7 +1246,7 @@ private fun ProPanel(engine: CameraEngine, onClose: () -> Unit) {
         thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color.White.copy(alpha = 0.3f)
     )
     Column(
-        Modifier.fillMaxWidth().liquidGlass(RoundedCornerShape(28.dp), 1.5f).padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp).liquidGlass(RoundedCornerShape(30.dp), 1.4f).padding(horizontal = 18.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -1360,43 +1299,148 @@ private fun ProPanel(engine: CameraEngine, onClose: () -> Unit) {
     }
 }
 
+// ---------------------------------- Panel bawah ----------------------------------
+
+/** Panel kaca di atas tombol rana: nilai (kuning) di kiri, chip di kanan, lalu slider. */
 @Composable
-private fun DepthPanel(engine: CameraEngine, onClose: () -> Unit) {
-    val yellowSlider = SliderDefaults.colors(
-        thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-    )
+private fun DockPanel(
+    value: String,
+    valueActive: Boolean,
+    chips: @Composable () -> Unit,
+    content: @Composable () -> Unit
+) {
     Column(
-        Modifier.fillMaxWidth().liquidGlass(RoundedCornerShape(28.dp), 1.5f).padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            .liquidGlass(RoundedCornerShape(30.dp), 1.4f)
+            .padding(horizontal = 18.dp, vertical = 12.dp)
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Blur latar belakang", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Chip(if (engine.depth) "ON" else "OFF", engine.depth, true) { engine.depth = !engine.depth }
-                Chip("Selesai", false, true, onClose)
-            }
+            Text(value, color = if (valueActive) Yellow else Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { chips() }
         }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "ƒ" + String.format(Locale.US, "%.1f", 16f - 14.6f * engine.depthBlur),
-                color = if (engine.depth) Yellow else Color.White, fontSize = 14.sp,
-                fontWeight = FontWeight.Bold, modifier = Modifier.width(60.dp)
-            )
-            Slider(
-                value = engine.depthBlur, onValueChange = { engine.depthBlur = it },
-                modifier = Modifier.weight(1f), colors = yellowSlider
-            )
+        content()
+    }
+}
+
+@Composable
+private fun DockChip(text: String, active: Boolean = false, onClick: () -> Unit = {}) {
+    Box(
+        Modifier.bounceClick(onClick = onClick).liquidGlass(RoundedCornerShape(50), 0.8f)
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, color = if (active) Yellow else Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp)
+    }
+}
+
+@Composable
+private fun DockSlider(
+    value: Float,
+    onChange: (Float) -> Unit,
+    range: ClosedFloatingPointRange<Float> = 0f..1f,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier.fillMaxWidth()
+) {
+    Slider(
+        value = value, onValueChange = onChange, valueRange = range, enabled = enabled, modifier = modifier,
+        colors = SliderDefaults.colors(
+            thumbColor = Color.White, activeTrackColor = Yellow, inactiveTrackColor = Color.White.copy(alpha = 0.35f)
+        ),
+        thumb = { Box(Modifier.size(width = 30.dp, height = 22.dp).clip(RoundedCornerShape(50)).background(Color.White)) }
+    )
+}
+
+private fun qualityLabel(e: CameraEngine): String = when (e.vkind) {
+    VideoKind.CINEMATIC -> "CINEMATIC · ${e.res.label}"
+    VideoKind.SLOMO -> "SLO-MO · ${e.slomoFps}"
+    VideoKind.TIMELAPSE -> "LAPSE · ${e.lapseSpeed}×"
+    else -> "${e.res.label} · ${e.fps}"
+}
+
+@Composable
+private fun EvPanel(engine: CameraEngine, video: Boolean, onQuality: () -> Unit) {
+    DockPanel(
+        value = String.format(Locale.US, "%+.1f", engine.ev * engine.evStep),
+        valueActive = engine.ev != 0,
+        chips = {
+            if (engine.ev != 0) DockChip("RESET") { engine.changeEv(0) }
+            if (video && !engine.recording) DockChip(qualityLabel(engine), false, onQuality)
         }
+    ) {
+        DockSlider(
+            value = engine.ev.toFloat(),
+            onChange = { engine.changeEv(it.roundToInt()) },
+            range = engine.evMin.toFloat()..engine.evMax.toFloat().coerceAtLeast(engine.evMin + 1f)
+        )
+    }
+}
+
+@Composable
+private fun DepthPanel(engine: CameraEngine, onClose: () -> Unit) {
+    DockPanel(
+        value = "ƒ/" + String.format(Locale.US, "%.1f", 16f - 14.6f * engine.depthBlur),
+        valueActive = engine.depth,
+        chips = {
+            DockChip("AI •", engine.depth)
+            DockChip("DEPTH", engine.depth) { engine.depth = !engine.depth }
+            DockChip("OK", false, onClose)
+        }
+    ) {
+        DockSlider(value = engine.depthBlur, onChange = { engine.depthBlur = it })
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Area", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(60.dp))
-            Slider(
-                value = engine.depthArea, onValueChange = { engine.depthArea = it },
-                modifier = Modifier.weight(1f), colors = yellowSlider
-            )
+            Text("Area", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(48.dp))
+            DockSlider(value = engine.depthArea, onChange = { engine.depthArea = it }, modifier = Modifier.weight(1f))
         }
         Text(
-            "Ketuk objek di layar untuk memilih yang tetap tajam. Wajah dikenali otomatis.",
-            color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp
+            "Ketuk objek di layar untuk memilih yang tetap tajam.",
+            color = Color.White.copy(alpha = 0.65f), fontSize = 11.sp
         )
+    }
+}
+
+@Composable
+private fun QualityPanel(engine: CameraEngine) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            .liquidGlass(RoundedCornerShape(30.dp), 1.4f).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Chip("NORMAL", engine.vkind == VideoKind.NORMAL, true) { engine.changeKind(VideoKind.NORMAL) }
+            Chip("SLO-MO", engine.vkind == VideoKind.SLOMO, engine.slomoOptions.isNotEmpty()) { engine.changeKind(VideoKind.SLOMO) }
+            Chip("LAPSE", engine.vkind == VideoKind.TIMELAPSE, true) { engine.changeKind(VideoKind.TIMELAPSE) }
+        }
+        if (engine.vkind == VideoKind.SLOMO) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                engine.slomoOptions.forEach { f ->
+                    Chip("$f fps", f == engine.slomoFps, true) { engine.changeSlomo(f) }
+                }
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Res.values().forEach { r ->
+                    Chip(r.label, r == engine.res, engine.caps.any { it.first == r }) { engine.changeRes(r) }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                VideoRatio.values().forEach { vr ->
+                    Chip(vr.label, vr == engine.vratio, engine.ratioAvailable(vr)) { engine.changeRatio(vr) }
+                }
+            }
+            if (engine.vkind == VideoKind.TIMELAPSE) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(2, 4, 10, 30, 60).forEach { sp ->
+                        Chip("${sp}×", sp == engine.lapseSpeed, true) { engine.changeLapse(sp) }
+                    }
+                }
+            } else if (engine.vkind == VideoKind.NORMAL) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(30, 60).forEach { f ->
+                        Chip("$f fps", f == engine.fps, (engine.res to f) in engine.caps) { engine.changeFps(f) }
+                    }
+                }
+            }
+        }
     }
 }
