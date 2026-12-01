@@ -52,7 +52,12 @@ import kotlin.math.roundToInt
 
 enum class CamMode { VIDEO, PHOTO }
 enum class FlashMode { OFF, AUTO, ON }
-enum class VideoKind { NORMAL, SLOMO, TIMELAPSE }
+enum class VideoKind { NORMAL, CINEMATIC, SLOMO, TIMELAPSE }
+
+/** Rasio video yang bisa dipilih (selama ukurannya didukung kamera). */
+enum class VideoRatio(val label: String, val rw: Int, val rh: Int) {
+    R169("16:9", 16, 9), R43("4:3", 4, 3), R11("1:1", 1, 1)
+}
 
 /** Pilihan white balance untuk mode Pro. */
 val WB_LABELS = listOf("AUTO", "DAY", "CLOUD", "TUNG", "FL")
@@ -95,6 +100,7 @@ class CameraEngine(private val context: Context) {
     private val handler = Handler(thread.looper)
     private val executor = Executor { handler.post(it) }
     private val io = Executors.newSingleThreadExecutor()
+    private val prefs = context.getSharedPreferences("jordicam", Context.MODE_PRIVATE)
 
     // ---------- State untuk UI (baca saja dari UI) ----------
     var mode by mutableStateOf(CamMode.PHOTO)
@@ -169,6 +175,14 @@ class CameraEngine(private val context: Context) {
     var slomoOptions by mutableStateOf<List<Int>>(emptyList())
     var slomoFps by mutableStateOf(120)
     var lapseSpeed by mutableStateOf(10)
+    var vratio by mutableStateOf(VideoRatio.R169)
+    val vratioEff: VideoRatio get() = if (vkind == VideoKind.SLOMO) VideoRatio.R169 else vratio
+
+    // kamera ultra-wide untuk zoom 0,5x (hanya kalau ponsel mengizinkan aplikasi membukanya)
+    var ultraOk by mutableStateOf(false)
+
+    // nama di watermark (disimpan permanen)
+    var watermarkName by mutableStateOf(prefs.getString("wm_name", "") ?: "")
 
     // ---------- Internal ----------
     private var texture: SurfaceTexture? = null
@@ -196,6 +210,12 @@ class CameraEngine(private val context: Context) {
     @Volatile private var torchOn = false
     private var hsMap: Map<Int, Pair<Size, Range<Int>>> = emptyMap()
     private var hsRange: Range<Int>? = null
+    private var mainId = ""
+    private var ultraId: String? = null
+    @Volatile private var ultraActive = false
+    private var camZoomMin = 1f
+    private var camZoomMax = 1f
+    private var vSizes: Set<Pair<Int, Int>> = emptySet()
     private val hdrFrames = ArrayList<ByteArray>()
     @Volatile private var hdrActive = false
     private var hdrToken = 0
@@ -266,8 +286,24 @@ class CameraEngine(private val context: Context) {
         requestRepeat()
     }
 
+    /** Zoom yang dikirim ke kamera. Kamera ultra-wide: tampilan 0,5x = rasio 1x di kamera itu. */
+    private fun camZoom(): Float = (if (ultraActive) zoom * 2f else zoom).coerceIn(camZoomMin, camZoomMax)
+
     fun changeZoom(z: Float) {
-        zoom = z.coerceIn(zoomMin, zoomMax)
+        if (ultraOk && !front) {
+            // saat merekam, kamera tidak boleh ditukar
+            val lo = if (recording && !ultraActive) 1f else zoomMin
+            val hi = if (recording && ultraActive) 0.995f else zoomMax
+            zoom = z.coerceIn(lo, hi)
+            val wantUltra = zoom < 0.995f
+            if (wantUltra != ultraActive) {
+                ultraActive = wantUltra
+                handler.post { closeCamera(); openCamera() }
+                return
+            }
+        } else {
+            zoom = z.coerceIn(zoomMin, zoomMax)
+        }
         requestRepeat()
     }
 
@@ -275,6 +311,7 @@ class CameraEngine(private val context: Context) {
         if (recording || caps.none { it.first == r }) return
         res = r
         if ((r to fps) !in caps) fps = 30
+        if (!ratioAvailable(vratio)) vratio = VideoRatio.R169
         handler.post { if (mode == CamMode.VIDEO) startSession() }
     }
 
@@ -291,6 +328,36 @@ class CameraEngine(private val context: Context) {
     }
 
     fun toggleAspect() { aspect169 = !aspect169; restartPhotoSession() }
+
+    // ---- rasio video ----
+    fun videoSize(r: Res, vr: VideoRatio): Pair<Int, Int> = (r.h * vr.rw / vr.rh) to r.h
+    fun ratioAvailable(vr: VideoRatio): Boolean = vr == VideoRatio.R169 || videoSize(res, vr) in vSizes
+    fun changeRatio(vr: VideoRatio) {
+        if (recording || !ratioAvailable(vr)) return
+        vratio = vr
+        handler.post { if (mode == CamMode.VIDEO) startSession() }
+    }
+    fun cycleRatio() {
+        val all = VideoRatio.values().filter { ratioAvailable(it) }
+        if (all.size < 2) return
+        changeRatio(all[(all.indexOf(vratio) + 1) % all.size])
+    }
+
+    /** Pilih mode video (VIDEO atau CINEMATIC) dalam satu langkah. */
+    fun selectVideo(cinematic: Boolean) {
+        if (recording) return
+        val newKind = if (cinematic) VideoKind.CINEMATIC
+            else if (vkind == VideoKind.CINEMATIC) VideoKind.NORMAL else vkind
+        val changed = newKind != vkind
+        vkind = newKind
+        if (mode != CamMode.VIDEO) changeMode(CamMode.VIDEO)
+        else if (changed) handler.post { startSession() }
+    }
+
+    fun updateWatermarkName(n: String) {
+        watermarkName = n.trim().take(40)
+        prefs.edit().putString("wm_name", watermarkName).apply()
+    }
 
     fun toggleHdr() {
         hdr = !hdr
@@ -369,8 +436,8 @@ class CameraEngine(private val context: Context) {
                 else -> { xn = u; yn = v }
             }
             // area yang terlihat setelah zoom = potongan tengah dari sensor
-            val cw = arr.width() / zoom
-            val ch = arr.height() / zoom
+            val cw = arr.width() / camZoom()
+            val ch = arr.height() / camZoom()
             val left = arr.left + (arr.width() - cw) / 2f
             val top = arr.top + (arr.height() - ch) / 2f
             val cx = (left + xn * cw).toInt()
@@ -426,8 +493,8 @@ class CameraEngine(private val context: Context) {
         if (SystemClock.elapsedRealtime() - manualSubjectMs < 5000) return
         val arr = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
         val f = faces.maxByOrNull { it.bounds.width() * it.bounds.height() } ?: return
-        val cw = arr.width() / zoom
-        val ch = arr.height() / zoom
+        val cw = arr.width() / camZoom()
+        val ch = arr.height() / camZoom()
         val left = arr.left + (arr.width() - cw) / 2f
         val top = arr.top + (arr.height() - ch) / 2f
         val xn = ((f.bounds.centerX() - left) / cw).coerceIn(0f, 1f)
@@ -466,7 +533,7 @@ class CameraEngine(private val context: Context) {
 
     private fun wmText(): String? =
         if (!watermark) null
-        else "JordiCam  •  ${Build.MODEL}  •  " + SimpleDateFormat("d MMM yyyy  HH:mm", Locale.getDefault()).format(Date())
+        else (watermarkName.ifBlank { "JordiCam" }) + "  •  ${Build.MODEL}  •  " + SimpleDateFormat("d MMM yyyy  HH:mm", Locale.getDefault()).format(Date())
 
     /** HDR 3 foto: jepret gelap-normal-terang berurutan, lalu digabung. */
     private fun doHdr(dev: CameraDevice, s: CameraCaptureSession, ir: ImageReader) {
@@ -558,7 +625,13 @@ class CameraEngine(private val context: Context) {
                 s.capture(b.build(), null, handler)
                 handler.postDelayed({ finishLive(rec, job, shutterUs) }, LIVE_POST_MS + 250)
                 // senter mati 1 detik setelah jepret, jadi kedip flash (nyala lalu mati) ikut terekam di klip
-                if (torch) handler.postDelayed({ if (torchOn) { torchOn = false; startRepeating() } }, 1000)
+                if (torch) {
+                    // kedipan 1 (utama): senter sudah menyala sejak sebelum jepret, mati 700 ms sesudahnya
+                    handler.postDelayed({ if (torchOn) { torchOn = false; startRepeating() } }, 700)
+                    // kedipan 2 (cepat): nyala 200 ms lalu mati, semuanya masih di dalam klip Live (2 detik setelah jepret)
+                    handler.postDelayed({ torchOn = true; startRepeating() }, 900)
+                    handler.postDelayed({ torchOn = false; startRepeating() }, 1100)
+                }
             } else {
                 s.capture(b.build(), null, handler)
             }
@@ -576,9 +649,12 @@ class CameraEngine(private val context: Context) {
         if (!resumed || device != null || texture == null) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         val wanted = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-        val id = manager.cameraIdList.firstOrNull {
+        if (front) ultraActive = false
+        val mainPick = manager.cameraIdList.firstOrNull {
             manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == wanted
         } ?: return
+        if (!front && mainId != mainPick) { mainId = mainPick; detectUltra(mainPick) }
+        val id = if (!front && ultraActive) (ultraId ?: mainPick) else mainPick
         val c = manager.getCameraCharacteristics(id)
         chars = c
         sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
@@ -589,9 +665,15 @@ class CameraEngine(private val context: Context) {
         hasFlash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         if (!hasFlash) flash = FlashMode.OFF
         val zr = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-        zoomMin = zr?.lower ?: 1f
-        zoomMax = minOf(zr?.upper ?: 1f, 10f)
-        zoom = zoom.coerceIn(zoomMin, zoomMax)
+        camZoomMin = zr?.lower ?: 1f
+        camZoomMax = zr?.upper ?: 1f
+        if (id == mainPick) {
+            if (camZoomMin < 0.99f) ultraId = null   // kamera utama sudah punya 0,5x sendiri
+            ultraOk = !front && ultraId != null
+            zoomMax = minOf(camZoomMax, 10f)
+            zoomMin = if (ultraOk) 0.5f else camZoomMin
+            zoom = zoom.coerceIn(zoomMin, zoomMax)
+        }
         aeRanges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
 
         // kemampuan pengaturan foto
@@ -640,11 +722,57 @@ class CameraEngine(private val context: Context) {
                 override fun onDisconnected(d: CameraDevice) { d.close(); device = null }
                 override fun onError(d: CameraDevice, error: Int) {
                     Log.e(tag, "camera error $error"); d.close(); device = null
+                    if (id != mainPick) fallbackFromUltra()
                 }
             }, handler)
         } catch (e: Exception) {
             Log.e(tag, "openCamera", e)
+            if (id != mainPick) fallbackFromUltra()
         }
+    }
+
+    /** Panjang fokus setara 35mm (supaya kamera berbeda sensor bisa dibandingkan). */
+    private fun eqFocal(c: CameraCharacteristics): Float? {
+        val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val sz = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        val diag = Math.hypot(sz.width.toDouble(), sz.height.toDouble()).toFloat()
+        if (diag <= 0f) return null
+        return f * 43.27f / diag
+    }
+
+    /** Cari kamera ultra-wide di belakang (jauh lebih lebar dari kamera utama). */
+    private fun detectUltra(mainPick: String) {
+        ultraId = null
+        try {
+            val mainEq = eqFocal(manager.getCameraCharacteristics(mainPick)) ?: return
+            var best: String? = null
+            var bestEq = mainEq * 0.75f
+            for (cid in manager.cameraIdList) {
+                if (cid == mainPick) continue
+                val cc = manager.getCameraCharacteristics(cid)
+                if (cc.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+                val cl = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE !in cl) continue
+                val jpeg = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.JPEG)
+                if (jpeg == null || jpeg.none { it.width.toLong() * it.height >= 4_000_000L }) continue
+                val eq = eqFocal(cc) ?: continue
+                if (eq < bestEq) { bestEq = eq; best = cid }
+            }
+            ultraId = best
+            Log.i(tag, "ultra-wide: $best (utama ${mainEq}mm)")
+        } catch (e: Exception) {
+            Log.e(tag, "detectUltra", e)
+        }
+    }
+
+    /** Kamera ultra-wide gagal dibuka: matikan 0,5x dan kembali ke kamera utama. */
+    private fun fallbackFromUltra() {
+        ultraId = null
+        ultraOk = false
+        ultraActive = false
+        zoomMin = 1f
+        zoom = 1f
+        handler.post { openCamera() }
     }
 
     private fun closeCamera() {
@@ -670,6 +798,7 @@ class CameraEngine(private val context: Context) {
     private fun computeCaps(c: CameraCharacteristics) {
         val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
         val sizes = map.getOutputSizes(MediaRecorder::class.java) ?: return
+        vSizes = sizes.map { it.width to it.height }.toSet()
         val out = mutableSetOf<Pair<Res, Int>>()
         for (r in Res.values()) {
             val size = sizes.firstOrNull { it.width == r.w && it.height == r.h } ?: continue
@@ -711,6 +840,9 @@ class CameraEngine(private val context: Context) {
         if (slomoOptions.isEmpty() && vkind == VideoKind.SLOMO) vkind = VideoKind.NORMAL
     }
 
+    private fun cineRange(): Range<Int>? = aeRanges.firstOrNull { it.lower == 24 && it.upper == 24 }
+    private fun cineFps(): Int = if (cineRange() != null) 24 else 30
+
     private fun fpsRange(f: Int): Range<Int>? =
         aeRanges.firstOrNull { it.lower == f && it.upper == f }
             ?: aeRanges.filter { it.upper == f }.minByOrNull { it.lower }
@@ -748,6 +880,14 @@ class CameraEngine(private val context: Context) {
     private fun pickPreview(map: StreamConfigurationMap, ratio: Float, maxW: Int): Size =
         pickSize(map.getOutputSizes(SurfaceTexture::class.java), ratio, maxW)
 
+    private fun pickVideoPreview(map: StreamConfigurationMap): Size {
+        val rf = vratioEff.rw.toFloat() / vratioEff.rh
+        return map.getOutputSizes(SurfaceTexture::class.java)
+            .filter { it.width <= 1920 }
+            .sortedWith(compareBy<Size>({ (abs(it.width.toFloat() / it.height - rf) / 0.02f).toInt() }, { -(it.width.toLong() * it.height) }))
+            .firstOrNull() ?: pickPreview(map, 16f / 9f, 1920)
+    }
+
     private fun startSession() {
         val dev = device ?: return
         val st = texture ?: return
@@ -762,7 +902,7 @@ class CameraEngine(private val context: Context) {
         if (mode == CamMode.VIDEO) {
             hs = if (vkind == VideoKind.SLOMO) hsMap[slomoFps] else null
             hsRange = hs?.second
-            pSize = hs?.first ?: pickPreview(map, 16f / 9f, 1920)
+            pSize = hs?.first ?: pickVideoPreview(map)
             try { prepareRecorder() } catch (e: Exception) {
                 Log.e(tag, "prepareRecorder gagal", e); releaseRecorder(); return
             }
@@ -888,7 +1028,7 @@ class CameraEngine(private val context: Context) {
             if ((c?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(r))
         }
 
-        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, camZoom())
         b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (ev + baseBias(video)).coerceIn(evMin, evMax))
         effects.getOrNull(styleIdx)?.let { b.set(CaptureRequest.CONTROL_EFFECT_MODE, it) }
         if (night && nightOk && !video && !proActive) {
@@ -944,7 +1084,7 @@ class CameraEngine(private val context: Context) {
         }
 
         // Stabilisasi: video pakai EIS kalau ada, selain itu OIS; foto pakai OIS
-        if (stab) {
+        if (stab || (video && vkind == VideoKind.CINEMATIC)) {
             val vs = c?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
             val os = c?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
             if (video && CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON in vs) {
@@ -968,14 +1108,19 @@ class CameraEngine(private val context: Context) {
             else liveRec?.surface?.let { b.addTarget(it) }
             applyCommon(b, video)
             val range = when {
+                video && vkind == VideoKind.CINEMATIC -> cineRange() ?: lowLightRange(30)
                 video -> lowLightRange(fps)
                 liveRec != null -> liveRange()
                 else -> previewRange()
             }
             range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
             // flash AUTO: AE harus melaporkan "perlu flash" supaya Live Photo tahu kapan senter dinyalakan
-            if (!video && flash == FlashMode.AUTO && hasFlash && !proActive) {
+            if (!video && flash == FlashMode.AUTO && hasFlash && !proActive && !torchOn) {
                 b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+            }
+            // senter (torch) diabaikan kalau AE sedang AUTO_FLASH / ALWAYS_FLASH, jadi saat torch dipakai paksa AE biasa
+            if (!video && torchOn && !proActive) {
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             }
             // Low Light Boost (Android 15+, hanya di perangkat yang mendukung; nilai 6)
             if (flash == FlashMode.OFF && !proActive &&
@@ -996,17 +1141,19 @@ class CameraEngine(private val context: Context) {
         tempFile?.delete()
         val f = File(context.cacheDir, "rec_${System.currentTimeMillis()}.mp4")
         tempFile = f
-        val special = vkind != VideoKind.NORMAL
+        val timeFx = vkind == VideoKind.SLOMO || vkind == VideoKind.TIMELAPSE
+        val effFps = if (vkind == VideoKind.CINEMATIC) cineFps() else fps
         val hsPick = if (vkind == VideoKind.SLOMO) hsMap[slomoFps] else null
-        val vw = hsPick?.first?.width ?: res.w
-        val vh = hsPick?.first?.height ?: res.h
-        val hevc = !special && pickCodec(res, fps) == MediaFormat.MIMETYPE_VIDEO_HEVC
+        val vsz = videoSize(res, vratioEff)
+        val vw = hsPick?.first?.width ?: vsz.first
+        val vh = hsPick?.first?.height ?: vsz.second
+        val hevc = !timeFx && pickCodec(res, effFps) == MediaFormat.MIMETYPE_VIDEO_HEVC
         // slo-mo & time-lapse tidak merekam suara
-        val audio = !special && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val audio = !timeFx && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val bitrate = when {
             hsPick != null -> if (vw * vh > 1280 * 720) 40_000_000 else 24_000_000
             vkind == VideoKind.TIMELAPSE -> (res.mbps * 1_000_000L).toInt()
-            else -> (res.mbps * 1_000_000L * (if (fps >= 60) 3 else 2) / 2).toInt()
+            else -> (res.mbps * 1_000_000L * (if (effFps >= 60) 3 else 2) / 2).toInt()
         }
 
         @Suppress("DEPRECATION")
@@ -1016,7 +1163,7 @@ class CameraEngine(private val context: Context) {
         r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
         r.setOutputFile(f.absolutePath)
         r.setVideoEncodingBitRate(bitrate)
-        r.setVideoFrameRate(if (special) 30 else fps)
+        r.setVideoFrameRate(if (timeFx) 30 else effFps)
         if (hsPick != null) r.setCaptureRate(slomoFps.toDouble())
         else if (vkind == VideoKind.TIMELAPSE) r.setCaptureRate(30.0 / lapseSpeed)
         r.setVideoSize(vw, vh)
