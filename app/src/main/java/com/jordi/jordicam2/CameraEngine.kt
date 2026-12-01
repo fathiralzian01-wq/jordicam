@@ -371,7 +371,10 @@ class CameraEngine(private val context: Context) {
         else null
 
     private fun processDepth(bytes: ByteArray, p: DepthParams?): ByteArray {
-        if (p == null) return bytes
+        if (p == null) {
+            // tanpa bokeh: tetap bersihkan bintik warna
+            return try { Denoise.jpeg(bytes, sensorOrientation) ?: bytes } catch (t: Throwable) { bytes }
+        }
         return try {
             Bokeh.apply(bytes, p) ?: bytes
         } catch (e: Throwable) {
@@ -708,6 +711,18 @@ class CameraEngine(private val context: Context) {
         val nr = if (still || (video && fps <= 30)) CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
         else CaptureRequest.NOISE_REDUCTION_MODE_FAST
         if (nr in nrModes) b.set(CaptureRequest.NOISE_REDUCTION_MODE, nr)
+
+        if (still) {
+            // buang piksel panas (titik terang acak) dan kurangi penajaman berlebih yang memperkuat bintik
+            val hp = c?.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
+            if (CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY in hp) {
+                b.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+            }
+            val em = c?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
+            if (CaptureRequest.EDGE_MODE_FAST in em) {
+                b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+            }
+        }
     }
 
     private fun startRepeating() {
