@@ -245,7 +245,7 @@ class CameraEngine(private val context: Context) {
             val af = result.get(CaptureResult.CONTROL_AF_STATE)
             val fr = result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)
             val shutter = if (exp != null && exp > 0) "1/${(1e9 / exp).roundToInt()}" else "?"
-            debugInfo = "cam $cameraId  ISO $iso  $shutter  AE=$ae AF=$af  fps=$fr"
+            debugInfo = "cam $cameraId  ISO $iso  $shutter  AE=$ae AF=$af  fps=$fr\n$camReport"
         }
     }
 
@@ -750,8 +750,27 @@ class CameraEngine(private val context: Context) {
     }
 
     /** Cari kamera ultra-wide di belakang (jauh lebih lebar dari kamera utama). */
+    @Volatile private var camReport = ""
+
+    /** Daftar semua kamera yang terlihat oleh aplikasi (untuk diagnosa 0,5×). Tampil di info debug. */
+    private fun buildCamReport(): String = try {
+        manager.cameraIdList.joinToString("\n") { id ->
+            val c = manager.getCameraCharacteristics(id)
+            val face = if (c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) "B" else "F"
+            val eq = eqFocal(c)?.let { String.format(java.util.Locale.US, "%.0fmm", it) } ?: "?"
+            val zr = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { "${it.lower}-${it.upper}" } ?: "-"
+            val phys = if (Build.VERSION.SDK_INT >= 28) c.physicalCameraIds.joinToString(",") else ""
+            val bc = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE in
+                (c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0))
+            val mp = (c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.JPEG)
+                ?.maxOfOrNull { it.width.toLong() * it.height } ?: 0L) / 1_000_000L
+            "id$id $face eq=$eq zoom=$zr phys=[$phys] bc=$bc ${mp}MP"
+        }
+    } catch (e: Exception) { "report error: ${e.message}" }
+
     private fun detectUltra(mainPick: String) {
         ultraId = null
+        camReport = buildCamReport()
         try {
             val mainEq = eqFocal(manager.getCameraCharacteristics(mainPick)) ?: return
             var best: String? = null
