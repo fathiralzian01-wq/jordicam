@@ -187,8 +187,10 @@ class CameraEngine(private val context: Context) {
     // tampilan (disimpan permanen): seberapa "liquid" kacanya (0..1) dan seberapa hitam latar di luar preview (0 = abu, 1 = hitam pekat)
     var glassLiquid by mutableStateOf(prefs.getFloat("glass_liquid", 0.6f))
     var backdropDark by mutableStateOf(prefs.getFloat("backdrop_dark", 1f))
+    var glassDark by mutableStateOf(prefs.getFloat("glass_dark", 0.35f))   // seberapa hitam isi kaca (0 = bening, 1 = hampir hitam)
     fun saveLook() {
-        prefs.edit().putFloat("glass_liquid", glassLiquid).putFloat("backdrop_dark", backdropDark).apply()
+        prefs.edit().putFloat("glass_liquid", glassLiquid).putFloat("backdrop_dark", backdropDark)
+            .putFloat("glass_dark", glassDark).apply()
     }
 
     // ---------- Internal ----------
