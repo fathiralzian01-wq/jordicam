@@ -51,7 +51,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -158,8 +157,10 @@ import androidx.compose.ui.text.TextStyle
 
 private val Yellow = Color(0xFFFFD60A)
 private val RecRed = Color(0xFFFF3B30)
+/** Warna area di luar preview (atas/bawah saat rasio 4:3 / 1:1). Makin besar angkanya makin terang. */
 private val BackdropGray = Color(0xFF4A4A50)
 
+/** Ukuran huruf tombol mode (FOTO / VIDEO / POTRET / CINEMATIC). Ubah angka ini kalau mau lebih besar/kecil. */
 private val ModeFont = 15.sp
 private val ModeHPad = 13.dp
 private val ModeVPad = 12.dp
@@ -184,6 +185,7 @@ private fun liquidExitTop(): ExitTransition =
         scaleOut(tween(200), targetScale = 0.88f, transformOrigin = TransformOrigin(0.5f, 0f)) +
         slideOutVertically(tween(220)) { -it / 3 }
 
+/** Skala + crop supaya preview mengisi view tanpa gepeng (dan mirror untuk kamera depan). */
 private fun applyTransform(tv: TextureView, pw: Int, ph: Int, front: Boolean) {
     val vw = tv.width.toFloat()
     val vh = tv.height.toFloat()
@@ -194,10 +196,11 @@ private fun applyTransform(tv: TextureView, pw: Int, ph: Int, front: Boolean) {
     var sy = 1f
     if (viewAspect > contentAspect) sy = viewAspect / contentAspect else sx = contentAspect / viewAspect
     val m = Matrix()
-    m.setScale(sx, sy, vw / 2f, vh / 2f)
+    m.setScale(sx, sy, vw / 2f, vh / 2f) // kamera depan tidak di-mirror
     tv.setTransform(m)
 }
 
+// Shader AGSL (Android 13+): blur latar secara langsung di preview. Area elips di sekitar subjek tetap tajam.
 private const val DEPTH_AGSL = """
 uniform shader image;
 uniform float2 center;
@@ -220,6 +223,7 @@ half4 main(float2 coord) {
 }
 """
 
+// Versi AI: topeng orang dari ML Kit dipakai sebagai pengatur kekuatan blur per piksel.
 private const val DEPTH_MASK_AGSL = """
 uniform shader image;
 uniform shader mask;
@@ -256,6 +260,7 @@ private fun syncDepth(tv: TextureView, e: CameraEngine, mask: Bitmap?) {
             shader.setFloatUniform("maskScale", mask.width / vw, mask.height / vh)
             shader.setFloatUniform("blur", blurPx)
         } else {
+            // belum ada orang terdeteksi: elips di sekitar titik yang dipilih
             val contentAspect = e.previewH.toFloat() / e.previewW.toFloat()
             val viewAspect = vw / vh
             var sx = 1f
@@ -305,6 +310,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
     val textureHolder = remember { arrayOfNulls<TextureView>(1) }
     val video = engine.mode == CamMode.VIDEO
     val fullVideo = video && engine.vratioEff == VideoRatio.R169
+    // tinggi panel yang menempel di atas tombol rana (zoom ikut naik supaya tidak tertimpa)
     val dockH = when {
         showDepth && !video -> 200.dp
         showPro && engine.pro && !video -> 230.dp
@@ -321,6 +327,8 @@ private fun CameraScreenContent(engine: CameraEngine) {
         scope.launch { shutterFlash.snapTo(0.7f); shutterFlash.animateTo(0f, tween(220)) }
     }
 
+    // Zoom halus: semua input (pinch / tombol) hanya mengubah TARGET. Nilai zoom sebenarnya
+    // mengejar target dengan peredam di ruang logaritmik, jadi gerakannya tidak patah-patah.
     var zoomTarget by remember { mutableStateOf(1f) }
 
     LaunchedEffect(Unit) {
@@ -338,8 +346,11 @@ private fun CameraScreenContent(engine: CameraEngine) {
         }
     }
     LaunchedEffect(engine.front) { zoomTarget = 1f }
+    // di mode video, slider eksposur langsung muncul di bawah (ketuk preview untuk menyembunyikan)
     LaunchedEffect(video) { showEv = video; showQuality = false }
+    // bar aperture hanya ada di mode Sinematik
     LaunchedEffect(video, engine.vkind) { if (!(video && engine.vkind == VideoKind.CINEMATIC)) showAperture = false }
+    // histogram langsung: ambil gambar kecil dari preview beberapa kali per detik
     LaunchedEffect(engine.histo) {
         if (!engine.histo) { histoBins = null; return@LaunchedEffect }
         while (true) {
@@ -353,8 +364,10 @@ private fun CameraScreenContent(engine: CameraEngine) {
             delay(300)
         }
     }
+    // dial zoom menutup sendiri setelah 2,8 detik tanpa disentuh
     LaunchedEffect(showDial, zoomTarget) { if (showDial) { delay(2800); showDial = false } }
 
+    // AI di preview: ~10x per detik, ambil gambar kecil dari kamera lalu cari orangnya
     LaunchedEffect(engine.depth, engine.mode, engine.vkind) {
         if (!engine.depth || !(engine.mode == CamMode.PHOTO || engine.vkind == VideoKind.CINEMATIC) || Build.VERSION.SDK_INT < 33) {
             previewMask = null
@@ -393,6 +406,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
         }
     }
 
+    // tombol preset: animasi lambat di awal dan akhir, durasi mengikuti jarak zoom
     fun zoomTo(target: Float) {
         zoomJob[0]?.cancel()
         val from = zoomTarget
@@ -408,8 +422,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
         }
     }
 
-    // BACKGROUND UTAMA: hitam pekat
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize().background(lerp(BackdropGray, Color.Black, engine.backdropDark.coerceIn(0f, 1f)))) {
 
         // ---------- Preview ----------
         val targetRatio = if (video) engine.vratioEff.rh.toFloat() / engine.vratioEff.rw
@@ -446,11 +459,13 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 modifier = Modifier.fillMaxSize()
             )
 
+            // lapisan sentuhan: pinch = zoom, tap = fokus, tekan lama = info debug
             Box(
                 Modifier.fillMaxSize()
                     .pointerInput(Unit) {
                         detectTransformGestures { _, _, z, _ ->
                             zoomJob[0]?.cancel()
+                            // pinch diredam (z^0.8) supaya tidak terlalu sensitif
                             zoomTarget = (zoomTarget * z.toDouble().pow(0.8).toFloat())
                                 .coerceIn(engine.zoomMin, engine.zoomMax)
                         }
@@ -462,6 +477,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
                                 if (showPanel || showQuality || showEv || showDial || showPro) {
                                     closeOverlays()
                                 } else if (engine.canFocus || engine.depth) {
+                                    // posisi sentuhan -> posisi pada gambar (membalik crop/skala preview)
                                     val vw = size.width.toFloat()
                                     val vh = size.height.toFloat()
                                     val contentAspect = engine.previewH.toFloat() / engine.previewW.toFloat()
@@ -490,6 +506,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
             if (engine.grid) GridOverlay()
             if (engine.level) LevelOverlay(Modifier.align(Alignment.Center))
 
+            // kotak fokus
             focusPos?.let { p ->
                 val half = with(LocalDensity.current) { 36.dp.toPx() }
                 Box(
@@ -511,16 +528,19 @@ private fun CameraScreenContent(engine: CameraEngine) {
             }
         }
 
+        // kilatan saat jepret
         if (shutterFlash.value > 0f) {
             Box(Modifier.fillMaxSize().alpha(shutterFlash.value).background(Color.White))
         }
 
+        // hitung mundur timer
         if (countdown > 0) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(countdown.toString(), color = Yellow, fontSize = 110.sp, fontWeight = FontWeight.Light)
             }
         }
 
+        // ---------- Bar atas ----------
         Row(
             Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().height(56.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -597,12 +617,10 @@ private fun CameraScreenContent(engine: CameraEngine) {
             enter = fadeIn(), exit = fadeOut()
         ) {
             Column(
-                Modifier.fillMaxWidth()
-                    .navigationBarsPadding()
-                    .background(Color.Black.copy(alpha = 0.55f))   // ✅ HITAM di dock bawah
-                    .padding(bottom = 14.dp),
+                Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                // ---------- Panel yang menempel di atas tombol rana ----------
                 AnimatedVisibility(visible = showDepth && !video, enter = liquidEnterBottom(), exit = liquidExitBottom()) {
                     Column { DepthPanel(engine) { showDepth = false }; Spacer(Modifier.height(14.dp)) }
                 }
@@ -622,6 +640,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
                     }
                 }
 
+                // ---------- Zoom: tepat di atas tombol rana, pil aktif selalu di tengah ----------
                 Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
                     if (!showDial) ZoomBar(engine, onPreset = { zoomTo(it) }, onLongPress = { showDial = true })
                 }
@@ -632,6 +651,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
+                    // saat merekam, tombol samping hilang: hanya zoom, waktu (atas) dan tombol stop
                     if (!engine.recording) {
                         GlassCircle(46.dp, onClick = {
                             if (video) {
@@ -683,6 +703,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 }
                 Spacer(Modifier.height(36.dp))
 
+                // baris paling bawah: tinggi tetap supaya tombol rana tidak turun saat merekam
                 Box(Modifier.fillMaxWidth().height(52.dp), contentAlignment = Alignment.Center) {
                     if (!engine.recording) {
                         if (showAperture && video && engine.vkind == VideoKind.CINEMATIC) {
@@ -717,6 +738,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
             }
         }
 
+        // ---------- Panel pengaturan 3x3 ----------
         AnimatedVisibility(
             visible = showPanel,
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -774,6 +796,7 @@ private fun TopGlyph(active: Boolean, onClick: () -> Unit, content: @Composable 
     Box(Modifier.bounceClick(onClick = onClick).size(32.dp), contentAlignment = Alignment.Center) { content(tint) }
 }
 
+/** Chip rasio di bar atas: ketuk untuk ganti rasio (foto: 4:3/16:9, video: 16:9/4:3/1:1). */
 @Composable
 private fun RatioChip(label: String, active: Boolean, onClick: () -> Unit) {
     val tint by animateColorAsState(if (active) Yellow else Color.White, label = "ratioChip")
@@ -831,6 +854,10 @@ private fun zoomLabel(z: Float): String =
 
 private val ZoomShadow = TextStyle(shadow = Shadow(Color.Black.copy(alpha = 0.55f), blurRadius = 6f))
 
+/**
+ * Zoom ala iOS: tanpa kapsul. Hanya pil aktif yang punya lingkaran gelap + angka kuning,
+ * dan pil aktif selalu tepat di tengah layar (di atas tombol rana); yang lain di kiri/kanannya.
+ */
 @Composable
 private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress: () -> Unit, modifier: Modifier = Modifier) {
     val low = engine.zoomMin.takeIf { it < 0.95f && abs(it - 0.5f) > 0.02f }
@@ -890,6 +917,10 @@ private fun ModeItem(label: String, sel: Boolean, onPlaced: (LayoutCoordinates) 
     }
 }
 
+/**
+ * Bar mode ala iOS: kapsul lebar tetap, mode terpilih selalu di tengah, mode di kiri/kanannya
+ * terpotong di tepi kapsul (tidak tampil penuh). Urutan: SINEMATIK · VIDEO · FOTO · POTRET.
+ */
 @Composable
 private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit, modifier: Modifier = Modifier) {
     val inVideo = engine.mode == CamMode.VIDEO
@@ -971,6 +1002,7 @@ private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit, mod
     }
 }
 
+/** Bar aperture/bokeh di bawah (seperti iOS): [X]  ƒ2.0 + skala garis  [reset]. Kiri = ƒ kecil = blur kuat. */
 @Composable
 private fun ApertureBar(engine: CameraEngine, onClose: () -> Unit) {
     val f = 16f - 14.6f * engine.depthBlur
@@ -1016,7 +1048,9 @@ private fun ApertureTicks(pos: Float, onPos: (Float) -> Unit) {
                 Color.White.copy(alpha = 0.45f), Offset(x, cy - tick), Offset(x, cy + tick), strokeWidth = 1.2.dp.toPx()
             )
         }
+        // titik bawaan (ƒ standar)
         drawCircle(Color.White.copy(alpha = 0.6f), radius = 1.8.dp.toPx(), center = Offset(size.width * 0.3f, cy - tick - 4.dp.toPx()))
+        // garis kuning = nilai sekarang
         val x = size.width * pos.coerceIn(0f, 1f)
         drawLine(Yellow, Offset(x, cy - 9.dp.toPx()), Offset(x, cy + 9.dp.toPx()), strokeWidth = 2.dp.toPx())
     }
@@ -1060,6 +1094,7 @@ private fun GalleryThumb(engine: CameraEngine, onClick: () -> Unit) {
 
 // ---------------------------------- Panel 3x3 ----------------------------------
 
+/** Muncul membesar dengan jeda berurutan (efek pop seperti iOS). */
 @Composable
 private fun PopIn(index: Int, content: @Composable () -> Unit) {
     val a = remember { Animatable(0f) }
@@ -1189,6 +1224,7 @@ private fun SettingsPanel(
             .padding(horizontal = 10.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        // gagang: ketuk atau seret ke bawah untuk menutup
         Box(
             Modifier.fillMaxWidth().height(26.dp)
                 .pointerInput(Unit) {
@@ -1243,6 +1279,7 @@ private fun LookSlider(title: String, value: Float, onChange: (Float) -> Unit, o
     }
 }
 
+/** Efek tekan "liquid": tombol melebar-memipih saat ditekan lalu memantul kenyal. Kekenyalan ikut pengaturan liquid glass. */
 private fun Modifier.bounceClick(
     enabled: Boolean = true,
     onLongClick: (() -> Unit)? = null,
@@ -1274,6 +1311,7 @@ private fun Modifier.bounceClick(
         }
 }
 
+/** Satu tombol bulat + label. Kuning kalau pengaturannya bukan default. */
 @Composable
 private fun Tile(
     label: String,
@@ -1379,6 +1417,7 @@ private fun ProPanel(engine: CameraEngine, onClose: () -> Unit) {
 
 // ---------------------------------- Panel bawah ----------------------------------
 
+/** Panel kaca di atas tombol rana: nilai (kuning) di kiri, chip di kanan, lalu slider. */
 @Composable
 private fun DockPanel(
     value: String,
