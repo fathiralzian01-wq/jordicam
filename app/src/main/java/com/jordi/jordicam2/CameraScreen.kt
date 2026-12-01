@@ -222,6 +222,7 @@ fun CameraScreen(engine: CameraEngine) {
     var showEv by remember { mutableStateOf(false) }
     var showDepth by remember { mutableStateOf(false) }
     var showQuality by remember { mutableStateOf(false) }
+    var showDial by remember { mutableStateOf(false) }
     var countdown by remember { mutableStateOf(0) }
     val zoomJob = remember { arrayOfNulls<Job>(1) }
     val focusJob = remember { arrayOfNulls<Job>(1) }
@@ -231,7 +232,7 @@ fun CameraScreen(engine: CameraEngine) {
     val textureHolder = remember { arrayOfNulls<TextureView>(1) }
     val video = engine.mode == CamMode.VIDEO
 
-    fun closeOverlays() { showPanel = false; showEv = false; showQuality = false }
+    fun closeOverlays() { showPanel = false; showEv = false; showQuality = false; showDial = false }
 
     fun shoot() {
         engine.takePhoto()
@@ -257,6 +258,8 @@ fun CameraScreen(engine: CameraEngine) {
         }
     }
     LaunchedEffect(engine.front) { zoomTarget = 1f }
+    // dial zoom menutup sendiri setelah 2,8 detik tanpa disentuh
+    LaunchedEffect(showDial, zoomTarget) { if (showDial) { delay(2800); showDial = false } }
 
     // AI di preview: ~10x per detik, ambil gambar kecil dari kamera lalu cari orangnya
     LaunchedEffect(engine.depth, engine.mode) {
@@ -362,7 +365,7 @@ fun CameraScreen(engine: CameraEngine) {
                         detectTapGestures(
                             onLongPress = { engine.debugOn = !engine.debugOn },
                             onTap = { pos ->
-                                if (showPanel || showQuality || showEv) {
+                                if (showPanel || showQuality || showEv || showDial) {
                                     closeOverlays()
                                 } else if (engine.canFocus || engine.depth) {
                                     // posisi sentuhan -> posisi pada gambar (membalik crop/skala preview)
@@ -402,11 +405,22 @@ fun CameraScreen(engine: CameraEngine) {
                 )
             }
 
-            ZoomBar(
-                engine = engine,
-                onPreset = { zoomTo(it) },
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (video) 250.dp else 14.dp)
-            )
+            if (showDial) {
+                ZoomDial(
+                    zoom = zoomTarget,
+                    zoomMin = engine.zoomMin,
+                    zoomMax = engine.zoomMax,
+                    onZoom = { zoomJob[0]?.cancel(); zoomTarget = it },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (video) 236.dp else 0.dp)
+                )
+            } else {
+                ZoomBar(
+                    engine = engine,
+                    onPreset = { zoomTo(it) },
+                    onLongPress = { showDial = true },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (video) 250.dp else 14.dp)
+                )
+            }
         }
 
         // kilatan saat jepret
@@ -679,7 +693,7 @@ private fun zoomLabel(z: Float): String =
 
 /** Pil zoom: pil aktif membesar, berubah jadi nilai zoom saat ini, dan kuning (seperti iOS). */
 @Composable
-private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, modifier: Modifier = Modifier) {
+private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress: () -> Unit, modifier: Modifier = Modifier) {
     val presets = listOf(0.5f, 1f, 2f, 5f).filter { it >= engine.zoomMin - 0.01f && it <= engine.zoomMax + 0.01f }
     if (presets.size < 2) return
     val activeIdx = presets.indexOfLast { it <= engine.zoom + 0.02f }.coerceAtLeast(0)
@@ -697,7 +711,9 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, modifier: M
             val bg by animateColorAsState(if (active) Color.Black.copy(alpha = 0.5f) else Color.Transparent, label = "zb")
             val fg by animateColorAsState(if (active) Yellow else Color.White, label = "zf")
             Box(
-                Modifier.size(size).clip(CircleShape).background(bg).clickable { onPreset(p) },
+                Modifier.size(size).clip(CircleShape).background(bg).pointerInput(p) {
+                    detectTapGestures(onTap = { onPreset(p) }, onLongPress = { onLongPress() })
+                },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
