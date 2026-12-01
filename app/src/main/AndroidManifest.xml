@@ -7,7 +7,9 @@
 
     <application
         android:allowBackup="true"
-        android:label="JordiCam"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="Camerapi"
         android:theme="@style/Theme.JordiCam">
         <activity
             android:name=".MainActivity"
