@@ -45,8 +45,9 @@ object Bokeh {
         var base = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return null
 
         // putar sampai tegak sesuai orientasi sensor
-        if (p.orientation != 0) {
-            val m = Matrix().apply { postRotate(p.orientation.toFloat()) }
+        val rotDeg = Denoise.exifRotation(jpeg)   // ikuti EXIF asli foto, bukan tebakan
+        if (rotDeg != 0) {
+            val m = Matrix().apply { postRotate(rotDeg.toFloat()) }
             val rot = Bitmap.createBitmap(base, 0, 0, base.width, base.height, m, true)
             if (rot !== base) base.recycle()
             base = rot
