@@ -611,6 +611,15 @@ private fun CameraScreenContent(engine: CameraEngine) {
             )
         }
 
+        // area hitam di belakang baris bawah (galeri / mode / flip) saat rasio 16:9
+        AnimatedVisibility(
+            visible = fullVideo || (!video && engine.aspect169),
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = fadeIn(tween(250)), exit = fadeOut(tween(250))
+        ) {
+            Box(Modifier.fillMaxWidth().background(Color.Black).navigationBarsPadding().height(84.dp))
+        }
+
         // ---------- Kontrol bawah ----------
         AnimatedVisibility(
             visible = !showPanel,
