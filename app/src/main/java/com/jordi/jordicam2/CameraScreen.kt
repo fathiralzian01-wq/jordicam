@@ -1,9 +1,12 @@
 package com.jordi.jordicam2
 
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Matrix
 import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
+import android.graphics.Shader
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.SystemClock
@@ -97,6 +100,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.SegmentationMask
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -148,25 +156,57 @@ half4 main(float2 coord) {
 }
 """
 
-private fun syncDepth(tv: TextureView, e: CameraEngine) {
+// Versi AI: topeng orang dari ML Kit dipakai sebagai pengatur kekuatan blur per piksel.
+private const val DEPTH_MASK_AGSL = """
+uniform shader image;
+uniform shader mask;
+uniform float2 maskScale;
+uniform float blur;
+
+half4 main(float2 coord) {
+    float t = float(mask.eval(coord * maskScale).a);
+    float r = blur * t;
+    if (r < 0.75) { return image.eval(coord); }
+    float4 sum = float4(0.0);
+    for (int i = 0; i < 32; i++) {
+        float fi = float(i);
+        float rr = sqrt((fi + 0.5) / 32.0) * r;
+        float a = fi * 2.39996323;
+        sum += float4(image.eval(coord + float2(cos(a), sin(a)) * rr));
+    }
+    return half4(sum / 32.0);
+}
+"""
+
+private fun syncDepth(tv: TextureView, e: CameraEngine, mask: Bitmap?) {
     if (Build.VERSION.SDK_INT < 33) return
     val on = e.depth && e.mode == CamMode.PHOTO
     val vw = tv.width.toFloat()
     val vh = tv.height.toFloat()
     if (!on || vw == 0f || vh == 0f || e.previewW == 0) { tv.setRenderEffect(null); return }
     try {
-        val contentAspect = e.previewH.toFloat() / e.previewW.toFloat()
-        val viewAspect = vw / vh
-        var sx = 1f
-        var sy = 1f
-        if (viewAspect > contentAspect) sy = viewAspect / contentAspect else sx = contentAspect / viewAspect
-        val cx = (e.subjectU * vw - vw / 2f) * sx + vw / 2f
-        val cy = (e.subjectV * vh - vh / 2f) * sy + vh / 2f
-        val rx = vw * (0.15f + 0.35f * e.depthArea) * sx
-        val shader = RuntimeShader(DEPTH_AGSL)
-        shader.setFloatUniform("center", cx, cy)
-        shader.setFloatUniform("radius", rx, rx * 1.25f)
-        shader.setFloatUniform("blur", e.depthBlur * 0.06f * vw)
+        val blurPx = e.depthBlur * 0.06f * vw
+        val shader: RuntimeShader
+        if (mask != null) {
+            shader = RuntimeShader(DEPTH_MASK_AGSL)
+            shader.setInputShader("mask", BitmapShader(mask, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+            shader.setFloatUniform("maskScale", mask.width / vw, mask.height / vh)
+            shader.setFloatUniform("blur", blurPx)
+        } else {
+            // belum ada orang terdeteksi: elips di sekitar titik yang dipilih
+            val contentAspect = e.previewH.toFloat() / e.previewW.toFloat()
+            val viewAspect = vw / vh
+            var sx = 1f
+            var sy = 1f
+            if (viewAspect > contentAspect) sy = viewAspect / contentAspect else sx = contentAspect / viewAspect
+            val cx = (e.subjectU * vw - vw / 2f) * sx + vw / 2f
+            val cy = (e.subjectV * vh - vh / 2f) * sy + vh / 2f
+            val rx = vw * (0.15f + 0.35f * e.depthArea) * sx
+            shader = RuntimeShader(DEPTH_AGSL)
+            shader.setFloatUniform("center", cx, cy)
+            shader.setFloatUniform("radius", rx, rx * 1.25f)
+            shader.setFloatUniform("blur", blurPx)
+        }
         tv.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "image"))
     } catch (t: Throwable) {
         tv.setRenderEffect(null)
@@ -187,6 +227,8 @@ fun CameraScreen(engine: CameraEngine) {
     val focusJob = remember { arrayOfNulls<Job>(1) }
     var focusPos by remember { mutableStateOf<Offset?>(null) }
     val focusScale = remember { Animatable(1.5f) }
+    var previewMask by remember { mutableStateOf<Bitmap?>(null) }
+    val textureHolder = remember { arrayOfNulls<TextureView>(1) }
     val video = engine.mode == CamMode.VIDEO
 
     fun closeOverlays() { showPanel = false; showEv = false; showQuality = false }
@@ -215,6 +257,45 @@ fun CameraScreen(engine: CameraEngine) {
         }
     }
     LaunchedEffect(engine.front) { zoomTarget = 1f }
+
+    // AI di preview: ~10x per detik, ambil gambar kecil dari kamera lalu cari orangnya
+    LaunchedEffect(engine.depth, engine.mode) {
+        if (!engine.depth || engine.mode != CamMode.PHOTO || Build.VERSION.SDK_INT < 33) {
+            previewMask = null
+            return@LaunchedEffect
+        }
+        val seg = Segmentation.getClient(
+            SelfieSegmenterOptions.Builder().setDetectorMode(SelfieSegmenterOptions.STREAM_MODE).build()
+        )
+        try {
+            while (true) {
+                val tv = textureHolder[0]
+                if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                    val bw = 256
+                    val bh = (bw * tv.height / tv.width.toFloat()).roundToInt().coerceAtLeast(1)
+                    val frame = tv.getBitmap(bw, bh)
+                    if (frame != null) {
+                        val done = CompletableDeferred<SegmentationMask?>()
+                        seg.process(InputImage.fromBitmap(frame, 0))
+                            .addOnSuccessListener { done.complete(it) }
+                            .addOnFailureListener { done.complete(null) }
+                        val m = done.await()
+                        val raw = m?.let { Bokeh.maskToBitmap(it) }
+                        previewMask = raw?.let { r ->
+                            val big = Bitmap.createScaledBitmap(r, 512, (512f * r.height / r.width).roundToInt().coerceAtLeast(1), true)
+                            if (big !== r) r.recycle()
+                            big
+                        }
+                        frame.recycle()
+                    }
+                }
+                delay(80)
+            }
+        } finally {
+            seg.close()
+            previewMask = null
+        }
+    }
 
     // tombol preset: animasi lambat di awal dan akhir, durasi mengikuti jarak zoom
     fun zoomTo(target: Float) {
@@ -247,6 +328,7 @@ fun CameraScreen(engine: CameraEngine) {
             AndroidView(
                 factory = { ctx ->
                     TextureView(ctx).apply {
+                    textureHolder[0] = this
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) = engine.setTexture(st)
                             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
@@ -257,11 +339,11 @@ fun CameraScreen(engine: CameraEngine) {
                         }
                         addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                             applyTransform(v as TextureView, engine.previewW, engine.previewH, engine.front)
-                            syncDepth(v, engine)
+                            syncDepth(v, engine, previewMask)
                         }
                     }
                 },
-                update = { applyTransform(it, engine.previewW, engine.previewH, engine.front); syncDepth(it, engine) },
+                update = { applyTransform(it, engine.previewW, engine.previewH, engine.front); syncDepth(it, engine, previewMask) },
                 modifier = Modifier.fillMaxSize()
             )
 
