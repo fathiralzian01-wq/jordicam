@@ -373,7 +373,7 @@ class CameraEngine(private val context: Context) {
     private fun processDepth(bytes: ByteArray, p: DepthParams?): ByteArray {
         if (p == null) {
             // tanpa bokeh: tetap bersihkan bintik warna
-            return try { Denoise.jpeg(bytes, sensorOrientation) ?: bytes } catch (t: Throwable) { bytes }
+            return try { Denoise.jpeg(bytes) ?: bytes } catch (t: Throwable) { bytes }
         }
         return try {
             Bokeh.apply(bytes, p) ?: bytes
