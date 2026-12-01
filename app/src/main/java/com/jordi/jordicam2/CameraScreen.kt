@@ -871,10 +871,12 @@ private val ZoomShadow = TextStyle(shadow = Shadow(Color.Black.copy(alpha = 0.55
 @Composable
 private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress: () -> Unit, modifier: Modifier = Modifier) {
     val low = engine.zoomMin.takeIf { it < 0.95f && abs(it - 0.5f) > 0.02f }
+    val ctx = LocalContext.current
+    // 0,5 selalu tampil di kamera belakang; kalau ponsel tidak mengizinkan ultra-wide, tombolnya redup
     val presets = (listOfNotNull(low) + listOf(0.5f, 1f, 2f, 5f))
-        .filter { it >= engine.zoomMin - 0.01f && it <= engine.zoomMax + 0.01f }
+        .filter { (it >= engine.zoomMin - 0.01f || (it == 0.5f && !engine.front)) && it <= engine.zoomMax + 0.01f }
     if (presets.size < 2) return
-    val activeIdx = presets.indexOfLast { it <= engine.zoom + 0.02f }.coerceAtLeast(0)
+    val activeIdx = presets.indexOfLast { it <= engine.zoom + 0.02f && it >= engine.zoomMin - 0.01f }.coerceAtLeast(0)
 
     @Composable
     fun Item(p: Float, active: Boolean) {
@@ -884,8 +886,13 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress
         )
         val bg by animateColorAsState(if (active) Color.Black.copy(alpha = 0.55f) else Color.Transparent, label = "zb")
         val fg by animateColorAsState(if (active) Yellow else Color.White, label = "zf")
+        val ok = p >= engine.zoomMin - 0.01f
         Box(
-            Modifier.bounceClick(onLongClick = { onLongPress() }, onClick = { onPreset(p) })
+            Modifier.alpha(if (ok) 1f else 0.4f)
+                .bounceClick(onLongClick = { onLongPress() }, onClick = {
+                    if (ok) onPreset(p)
+                    else Toast.makeText(ctx, "Ponsel ini tidak mengizinkan aplikasi membuka kamera ultra-wide (0,5×)", Toast.LENGTH_SHORT).show()
+                })
                 .size(size).clip(CircleShape).background(bg),
             contentAlignment = Alignment.Center
         ) {
