@@ -124,7 +124,7 @@ object Denoise {
     }
 
     /** Untuk foto biasa (tanpa bokeh): decode, putar tegak, bersihkan, simpan lagi sebagai JPEG. */
-    fun jpeg(jpeg: ByteArray): ByteArray? {
+    fun jpeg(jpeg: ByteArray, watermark: String? = null): ByteArray? {
         val opts = BitmapFactory.Options().apply { inMutable = true }
         var bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return null
         val rotDeg = exifRotation(jpeg)
@@ -140,6 +140,7 @@ object Denoise {
             bmp = copy
         }
         chroma(bmp)
+        watermark?.let { Watermark.draw(bmp, it) }
         val out = ByteArrayOutputStream(jpeg.size)
         bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
         bmp.recycle()
