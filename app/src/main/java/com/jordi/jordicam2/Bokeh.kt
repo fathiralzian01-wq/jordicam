@@ -29,7 +29,8 @@ class DepthParams(
     val v: Float,
     val blur: Float,   // 0..1
     val area: Float,   // 0..1 (ukuran area tajam, dipakai kalau AI tidak menemukan orang)
-    val orientation: Int
+    val orientation: Int,
+    val watermark: String? = null
 )
 
 /**
@@ -120,6 +121,7 @@ object Bokeh {
         blurred.recycle()
 
         val out = ByteArrayOutputStream(jpeg.size)
+        p.watermark?.let { Watermark.draw(base, it) }
         base.compress(Bitmap.CompressFormat.JPEG, 95, out)
         base.recycle()
         return out.toByteArray()
@@ -264,7 +266,7 @@ object Bokeh {
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    private fun boxBlurF(a: FloatArray, w: Int, h: Int, r: Int) {
+    internal fun boxBlurF(a: FloatArray, w: Int, h: Int, r: Int) {
         val tmp = FloatArray(a.size)
         repeat(3) {
             blurHF(a, tmp, w, h, r)
