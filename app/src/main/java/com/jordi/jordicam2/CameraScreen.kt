@@ -57,6 +57,13 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Exposure
+import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.BrandingWatermark
+import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.HdrOn
+import androidx.compose.material.icons.rounded.Straighten
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VideoStable
 import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
@@ -223,6 +230,8 @@ fun CameraScreen(engine: CameraEngine) {
     var showDepth by remember { mutableStateOf(false) }
     var showQuality by remember { mutableStateOf(false) }
     var showDial by remember { mutableStateOf(false) }
+    var showPro by remember { mutableStateOf(false) }
+    var histoBins by remember { mutableStateOf<FloatArray?>(null) }
     var countdown by remember { mutableStateOf(0) }
     val zoomJob = remember { arrayOfNulls<Job>(1) }
     val focusJob = remember { arrayOfNulls<Job>(1) }
@@ -232,7 +241,7 @@ fun CameraScreen(engine: CameraEngine) {
     val textureHolder = remember { arrayOfNulls<TextureView>(1) }
     val video = engine.mode == CamMode.VIDEO
 
-    fun closeOverlays() { showPanel = false; showEv = false; showQuality = false; showDial = false }
+    fun closeOverlays() { showPanel = false; showEv = false; showQuality = false; showDial = false; showPro = false }
 
     fun shoot() {
         engine.takePhoto()
@@ -258,6 +267,20 @@ fun CameraScreen(engine: CameraEngine) {
         }
     }
     LaunchedEffect(engine.front) { zoomTarget = 1f }
+    // histogram langsung: ambil gambar kecil dari preview beberapa kali per detik
+    LaunchedEffect(engine.histo) {
+        if (!engine.histo) { histoBins = null; return@LaunchedEffect }
+        while (true) {
+            val tv = textureHolder[0]
+            if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                val bw = 96
+                val bh = (bw * tv.height / tv.width.toFloat()).roundToInt().coerceAtLeast(1)
+                val frame = tv.getBitmap(bw, bh)
+                if (frame != null) { histoBins = histogramOf(frame); frame.recycle() }
+            }
+            delay(300)
+        }
+    }
     // dial zoom menutup sendiri setelah 2,8 detik tanpa disentuh
     LaunchedEffect(showDial, zoomTarget) { if (showDial) { delay(2800); showDial = false } }
 
@@ -365,7 +388,7 @@ fun CameraScreen(engine: CameraEngine) {
                         detectTapGestures(
                             onLongPress = { engine.debugOn = !engine.debugOn },
                             onTap = { pos ->
-                                if (showPanel || showQuality || showEv || showDial) {
+                                if (showPanel || showQuality || showEv || showDial || showPro) {
                                     closeOverlays()
                                 } else if (engine.canFocus || engine.depth) {
                                     // posisi sentuhan -> posisi pada gambar (membalik crop/skala preview)
@@ -393,6 +416,9 @@ fun CameraScreen(engine: CameraEngine) {
                         )
                     }
             )
+
+            if (engine.grid) GridOverlay()
+            if (engine.level) LevelOverlay(Modifier.align(Alignment.Center))
 
             // kotak fokus
             focusPos?.let { p ->
@@ -457,7 +483,14 @@ fun CameraScreen(engine: CameraEngine) {
                         Modifier.glass(RoundedCornerShape(50)).clickable { showQuality = !showQuality }
                             .padding(horizontal = 16.dp, vertical = 8.dp)
                     ) {
-                        Text("${engine.res.label} · ${engine.fps}", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            when (engine.vkind) {
+                                VideoKind.SLOMO -> "SLO-MO · ${engine.slomoFps}"
+                                VideoKind.TIMELAPSE -> "TIME-LAPSE · ${engine.lapseSpeed}×"
+                                else -> "${engine.res.label} · ${engine.fps}"
+                            },
+                            color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold
+                        )
                     }
                 } else {
                     TopIcon(if (engine.live) Icons.Rounded.MotionPhotosOn else Icons.Rounded.MotionPhotosOff, engine.live) { engine.toggleLive() }
@@ -466,6 +499,13 @@ fun CameraScreen(engine: CameraEngine) {
                     if (engine.ev != 0) TopIcon(Icons.Rounded.Exposure, true) { showEv = !showEv; showDepth = false }
                 }
             }
+        }
+
+        if (engine.histo) {
+            HistogramOverlay(
+                histoBins,
+                Modifier.align(Alignment.TopStart).statusBarsPadding().padding(top = 62.dp, start = 12.dp)
+            )
         }
 
         if (engine.debugOn) {
@@ -484,6 +524,16 @@ fun CameraScreen(engine: CameraEngine) {
             exit = fadeOut() + slideOutVertically { -it / 2 }
         ) {
             DepthPanel(engine) { showDepth = false }
+        }
+
+        // ---------- Panel Pro manual ----------
+        AnimatedVisibility(
+            visible = showPro && engine.pro && !showPanel && !video,
+            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp, start = 16.dp, end = 16.dp),
+            enter = fadeIn() + slideInVertically { -it / 2 },
+            exit = fadeOut() + slideOutVertically { -it / 2 }
+        ) {
+            ProPanel(engine) { showPro = false }
         }
 
         // ---------- Slider exposure ----------
@@ -527,13 +577,34 @@ fun CameraScreen(engine: CameraEngine) {
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Res.values().forEach { r ->
-                        Chip(r.label, r == engine.res, engine.caps.any { it.first == r }) { engine.changeRes(r) }
-                    }
+                    Chip("NORMAL", engine.vkind == VideoKind.NORMAL, true) { engine.changeKind(VideoKind.NORMAL) }
+                    Chip("SLO-MO", engine.vkind == VideoKind.SLOMO, engine.slomoOptions.isNotEmpty()) { engine.changeKind(VideoKind.SLOMO) }
+                    Chip("LAPSE", engine.vkind == VideoKind.TIMELAPSE, true) { engine.changeKind(VideoKind.TIMELAPSE) }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(30, 60).forEach { f ->
-                        Chip("$f fps", f == engine.fps, (engine.res to f) in engine.caps) { engine.changeFps(f) }
+                if (engine.vkind == VideoKind.SLOMO) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        engine.slomoOptions.forEach { f ->
+                            Chip("$f fps", f == engine.slomoFps, true) { engine.changeSlomo(f) }
+                        }
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Res.values().forEach { r ->
+                            Chip(r.label, r == engine.res, engine.caps.any { it.first == r }) { engine.changeRes(r) }
+                        }
+                    }
+                    if (engine.vkind == VideoKind.TIMELAPSE) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(2, 4, 10, 30, 60).forEach { sp ->
+                                Chip("${sp}×", sp == engine.lapseSpeed, true) { engine.changeLapse(sp) }
+                            }
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(30, 60).forEach { f ->
+                                Chip("$f fps", f == engine.fps, (engine.res to f) in engine.caps) { engine.changeFps(f) }
+                            }
+                        }
                     }
                 }
             }
@@ -609,7 +680,7 @@ fun CameraScreen(engine: CameraEngine) {
                             )
                         } catch (_: Exception) {}
                     }
-                    ModeCapsule(engine)
+                    ModeCapsule(engine, onPortrait = { showDepth = true; showEv = false })
                     GlassCircle(52.dp, onClick = { engine.flip() }) {
                         Icon(Icons.Rounded.Cameraswitch, null, tint = Color.White, modifier = Modifier.size(26.dp))
                     }
@@ -629,7 +700,8 @@ fun CameraScreen(engine: CameraEngine) {
                 video = video,
                 onClose = { showPanel = false },
                 onExposure = { showPanel = false; showEv = true; showDepth = false },
-                onDepth = { engine.depth = !engine.depth; showPanel = false; showDepth = engine.depth; showEv = false }
+                onDepth = { engine.depth = !engine.depth; showPanel = false; showDepth = engine.depth; showEv = false },
+                onPro = { engine.togglePro(); showPanel = false; showPro = engine.pro; showDepth = false; showEv = false }
             )
         }
     }
@@ -730,7 +802,7 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress
 }
 
 @Composable
-private fun ModeCapsule(engine: CameraEngine) {
+private fun ModeCapsule(engine: CameraEngine, onPortrait: () -> Unit) {
     Row(
         Modifier.glass(RoundedCornerShape(50), 0.9f).padding(4.dp).pointerInput(Unit) {
             var acc = 0f
@@ -741,17 +813,32 @@ private fun ModeCapsule(engine: CameraEngine) {
             }
         }
     ) {
-        listOf(CamMode.VIDEO to "VIDEO", CamMode.PHOTO to "PHOTO").forEach { (m, label) ->
-            val sel = engine.mode == m
+        listOf("VIDEO", "PHOTO", "PORTRAIT").forEach { label ->
+            val sel = when (label) {
+                "VIDEO" -> engine.mode == CamMode.VIDEO
+                "PHOTO" -> engine.mode == CamMode.PHOTO && !engine.depth
+                else -> engine.mode == CamMode.PHOTO && engine.depth
+            }
             val bg by animateColorAsState(if (sel) Color.White.copy(alpha = 0.22f) else Color.Transparent, label = "mode")
             Box(
                 Modifier.clip(RoundedCornerShape(50)).background(bg)
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { engine.changeMode(m) }
-                    .padding(horizontal = 18.dp, vertical = 11.dp)
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                        when (label) {
+                            "VIDEO" -> engine.changeMode(CamMode.VIDEO)
+                            "PHOTO" -> { engine.depth = false; engine.changeMode(CamMode.PHOTO) }
+                            else -> {
+                                if (engine.heic) engine.toggleFormat()
+                                engine.depth = true
+                                engine.changeMode(CamMode.PHOTO)
+                                onPortrait()
+                            }
+                        }
+                    }
+                    .padding(horizontal = 9.dp, vertical = 11.dp)
             ) {
                 Text(
                     label, color = if (sel) Color.White else Color.White.copy(alpha = 0.65f),
-                    fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp
+                    fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.3.sp
                 )
             }
         }
@@ -798,7 +885,8 @@ private fun SettingsPanel(
     video: Boolean,
     onClose: () -> Unit,
     onExposure: () -> Unit,
-    onDepth: () -> Unit
+    onDepth: () -> Unit,
+    onPro: () -> Unit
 ) {
     Column(
         Modifier.fillMaxWidth().navigationBarsPadding().padding(12.dp)
@@ -810,70 +898,85 @@ private fun SettingsPanel(
                     if (acc > 60f) { acc = 0f; onClose() }
                 }
             }
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(horizontal = 10.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
             Modifier.width(44.dp).height(5.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.55f))
                 .clickable { onClose() }
         )
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(16.dp))
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            // FLASH
             Tile("FLASH", engine.flash != FlashMode.OFF, engine.hasFlash, { engine.cycleFlash() }) { tint ->
                 Icon(
                     when (engine.flash) {
                         FlashMode.OFF -> Icons.Rounded.FlashOff
                         FlashMode.AUTO -> Icons.Rounded.FlashAuto
                         FlashMode.ON -> Icons.Rounded.FlashOn
-                    }, null, tint = tint, modifier = Modifier.size(30.dp)
+                    }, null, tint = tint, modifier = Modifier.size(28.dp)
                 )
             }
-            // LIVE
             Tile("LIVE", engine.live, !video, { engine.toggleLive() }) { tint ->
                 Icon(
                     if (engine.live) Icons.Rounded.MotionPhotosOn else Icons.Rounded.MotionPhotosOff,
-                    null, tint = tint, modifier = Modifier.size(30.dp)
+                    null, tint = tint, modifier = Modifier.size(28.dp)
                 )
             }
-            // ASPECT
             Tile("ASPECT", engine.aspect169, !video, { engine.toggleAspect() }) { tint ->
-                Text(if (engine.aspect169) "16:9" else "4:3", color = tint, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(if (engine.aspect169) "16:9" else "4:3", color = tint, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             }
-        }
-        Spacer(Modifier.height(16.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            // TIMER
             Tile("TIMER", engine.timer > 0, true, { engine.cycleTimer() }) { tint ->
-                if (engine.timer > 0) Text("${engine.timer}s", color = tint, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                else Icon(Icons.Rounded.TimerOff, null, tint = tint, modifier = Modifier.size(30.dp))
-            }
-            // EXPOSURE
-            Tile("EXPOSURE", engine.ev != 0, engine.evMax > engine.evMin, onExposure) { tint ->
-                Icon(Icons.Rounded.Exposure, null, tint = tint, modifier = Modifier.size(30.dp))
-            }
-            // STYLES
-            Tile("STYLES", engine.styleIdx != 0, engine.effects.size > 1, { engine.cycleStyle() }) { tint ->
-                Icon(Icons.Rounded.Palette, null, tint = tint, modifier = Modifier.size(30.dp))
+                if (engine.timer > 0) Text("${engine.timer}s", color = tint, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                else Icon(Icons.Rounded.TimerOff, null, tint = tint, modifier = Modifier.size(28.dp))
             }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            // DEPTH (belum tersedia)
+            Tile("EXPOSURE", engine.ev != 0, engine.evMax > engine.evMin, onExposure) { tint ->
+                Icon(Icons.Rounded.Exposure, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+            Tile("STYLES", engine.styleIdx != 0, engine.effects.size > 1, { engine.cycleStyle() }) { tint ->
+                Icon(Icons.Rounded.Palette, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
             Tile("DEPTH", engine.depth, !video && !engine.heic, onDepth) { tint ->
-                Icon(Icons.Rounded.BlurOn, null, tint = tint, modifier = Modifier.size(30.dp))
+                Icon(Icons.Rounded.BlurOn, null, tint = tint, modifier = Modifier.size(28.dp))
             }
-            // NIGHT MODE
-            Tile("NIGHT MODE", engine.night, engine.nightOk && !video, { engine.toggleNight() }) { tint ->
-                Icon(Icons.Rounded.Bedtime, null, tint = tint, modifier = Modifier.size(30.dp))
+            Tile("NIGHT", engine.night, engine.nightOk && !video && !engine.pro, { engine.toggleNight() }) { tint ->
+                Icon(Icons.Rounded.Bedtime, null, tint = tint, modifier = Modifier.size(28.dp))
             }
-            // FORMAT
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             Tile("FORMAT", engine.heic, engine.heicOk && !video, { engine.toggleFormat() }) { tint ->
                 Text(
-                    if (engine.heic) "HEIC" else "JPEG", color = tint, fontSize = 13.sp,
+                    if (engine.heic) "HEIC" else "JPEG", color = tint, fontSize = 12.sp,
                     fontWeight = FontWeight.Bold, textAlign = TextAlign.Center
                 )
+            }
+            Tile("GRID", engine.grid, true, { engine.grid = !engine.grid }) { tint ->
+                Icon(Icons.Rounded.GridOn, null, tint = tint, modifier = Modifier.size(26.dp))
+            }
+            Tile("LEVEL", engine.level, true, { engine.level = !engine.level }) { tint ->
+                Icon(Icons.Rounded.Straighten, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+            Tile("HISTO", engine.histo, true, { engine.histo = !engine.histo }) { tint ->
+                Icon(Icons.Rounded.BarChart, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            Tile("MARK", engine.watermark, !video, { engine.watermark = !engine.watermark }) { tint ->
+                Icon(Icons.Rounded.BrandingWatermark, null, tint = tint, modifier = Modifier.size(26.dp))
+            }
+            Tile("HDR", engine.hdr, !video && !engine.heic && !engine.pro, { engine.toggleHdr() }) { tint ->
+                Icon(Icons.Rounded.HdrOn, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+            Tile("STABIL", engine.stab, true, { engine.toggleStab() }) { tint ->
+                Icon(Icons.Rounded.VideoStable, null, tint = tint, modifier = Modifier.size(28.dp))
+            }
+            Tile("PRO", engine.pro, engine.proOk && !video && !engine.hdr, onPro) { tint ->
+                Icon(Icons.Rounded.Tune, null, tint = tint, modifier = Modifier.size(28.dp))
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -891,13 +994,13 @@ private fun Tile(
 ) {
     val tint by animateColorAsState(if (active) Yellow else Color.White, label = "tile")
     Column(
-        Modifier.width(96.dp).alpha(if (enabled) 1f else 0.35f).clickable(
+        Modifier.width(76.dp).alpha(if (enabled) 1f else 0.35f).clickable(
             enabled = enabled, interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick
         ),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            Modifier.size(64.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.38f))
+            Modifier.size(54.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.38f))
                 .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape),
             contentAlignment = Alignment.Center
         ) { content(tint) }
@@ -906,6 +1009,85 @@ private fun Tile(
     }
 }
 
+
+@Composable
+private fun SmallChip(text: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.clip(RoundedCornerShape(50))
+            .background(if (selected) Color.White else Color.White.copy(alpha = 0.12f))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+            color = if (selected) Color.Black else Color.White.copy(alpha = if (enabled) 1f else 0.3f)
+        )
+    }
+}
+
+private fun shutterLabel(ns: Long): String =
+    if (ns >= 400_000_000L) String.format(Locale.US, "%.1fs", ns / 1e9)
+    else "1/" + (1e9 / ns).roundToInt()
+
+@Composable
+private fun ProPanel(engine: CameraEngine, onClose: () -> Unit) {
+    val ys = SliderDefaults.colors(
+        thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+    )
+    Column(
+        Modifier.fillMaxWidth().glass(RoundedCornerShape(28.dp), 1.5f).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("PRO manual", color = Yellow, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SmallChip("Matikan", false, true) { engine.togglePro(); onClose() }
+                SmallChip("Selesai", false, true, onClose)
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("ISO ${engine.proIso}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(78.dp))
+            val lo = ln(engine.isoMin.toFloat())
+            val hi = ln(engine.isoMax.toFloat()).coerceAtLeast(lo + 0.01f)
+            Slider(
+                value = ln(engine.proIso.toFloat()).coerceIn(lo, hi),
+                onValueChange = { engine.setProIso(exp(it).roundToInt()) },
+                valueRange = lo..hi, modifier = Modifier.weight(1f), colors = ys
+            )
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(shutterLabel(engine.proShutterNs), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(78.dp))
+            val lo = ln(engine.expMinNs.toFloat())
+            val hi = ln(engine.expMaxNs.toFloat()).coerceAtLeast(lo + 0.01f)
+            Slider(
+                value = ln(engine.proShutterNs.toFloat()).coerceIn(lo, hi),
+                onValueChange = { engine.setProShutter(exp(it).toLong()) },
+                valueRange = lo..hi, modifier = Modifier.weight(1f), colors = ys
+            )
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(78.dp)) {
+                SmallChip(if (engine.proMf) "MF" else "AF", engine.proMf, engine.minFocusDist > 0f) { engine.setProMf(!engine.proMf) }
+            }
+            Slider(
+                value = engine.proFocus.coerceIn(0f, engine.minFocusDist.coerceAtLeast(0.01f)),
+                onValueChange = { engine.setProFocus(it) },
+                valueRange = 0f..engine.minFocusDist.coerceAtLeast(0.01f),
+                enabled = engine.proMf, modifier = Modifier.weight(1f), colors = ys
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            WB_LABELS.forEachIndexed { i, label ->
+                SmallChip(label, i == engine.proWb, WB_MODES[i] in engine.wbAvail) { engine.setProWb(i) }
+            }
+        }
+        Text(
+            "Kiri = fokus jauh, kanan = dekat. Shutter lambat butuh ponsel yang diam.",
+            color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp
+        )
+    }
+}
 
 @Composable
 private fun DepthPanel(engine: CameraEngine, onClose: () -> Unit) {
