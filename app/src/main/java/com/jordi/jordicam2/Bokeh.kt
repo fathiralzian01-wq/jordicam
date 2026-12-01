@@ -14,7 +14,10 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.SegmentationMask
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import java.io.ByteArrayOutputStream
+import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -31,9 +34,9 @@ class DepthParams(
 
 /**
  * Blur latar belakang.
- * 1) AI (ML Kit Selfie Segmentation, model ikut di dalam aplikasi, jalan offline) memisahkan orang
- *    dari latar, jadi hanya latar yang diburamkan.
- * 2) Kalau AI tidak menemukan orang, dipakai elips di sekitar titik yang dipilih.
+ * 1) AI Subject Segmentation: mendeteksi objek apa pun (orang, benda, makanan, hewan) lalu hanya latar diburamkan.
+ * 2) Cadangan: Selfie Segmentation (khusus orang, offline).
+ * 3) Kalau keduanya gagal, dipakai elips di sekitar titik yang dipilih.
  */
 object Bokeh {
 
@@ -57,16 +60,22 @@ object Bokeh {
         val h = base.height
 
         // salinan kecil: dipakai untuk blur DAN untuk AI
-        val sw = minOf(640, w)
+        val sw = minOf(800, w)
         val sh = (h * sw.toFloat() / w).roundToInt().coerceAtLeast(1)
         val small = Bitmap.createScaledBitmap(base, sw, sh, true)
         val px = IntArray(sw * sh)
         small.getPixels(px, 0, sw, 0, 0, sw, sh)
-        val aiMask = personMask(small)          // null kalau tidak ada orang
+        val fg = foreground(small, sw, sh)      // 1 = objek/orang, 0 = latar; null kalau tidak ada
         if (small !== base) small.recycle()
 
-        boxBlur(px, sw, sh, maxOf(1, (p.blur * 0.03f * sw).roundToInt()))
-        val blurSmall = Bitmap.createBitmap(px, sw, sh, Bitmap.Config.ARGB_8888)
+        val r = maxOf(1, (p.blur * 0.03f * sw).roundToInt())
+        val blurSmall: Bitmap
+        if (fg != null) {
+            blurSmall = maskedBlur(px, fg, sw, sh, r)   // blur latar saja, warna objek tidak ikut bocor
+        } else {
+            boxBlur(px, sw, sh, r)
+            blurSmall = Bitmap.createBitmap(px, sw, sh, Bitmap.Config.ARGB_8888)
+        }
         val blurred = Bitmap.createScaledBitmap(blurSmall, w, h, true)
         if (blurred !== blurSmall) blurSmall.recycle()
 
@@ -74,7 +83,10 @@ object Bokeh {
         val layer = canvas.saveLayer(0f, 0f, w.toFloat(), h.toFloat(), null)
         canvas.drawBitmap(blurred, 0f, 0f, null)
 
-        if (aiMask != null) {
+        if (fg != null) {
+            val mpx = IntArray(sw * sh)
+            for (i in mpx.indices) mpx[i] = ((1f - fg[i]) * 255f).roundToInt().coerceIn(0, 255) shl 24
+            val aiMask = Bitmap.createBitmap(mpx, sw, sh, Bitmap.Config.ARGB_8888)
             // alpha topeng: 255 di latar (buram dipertahankan), 0 di orang (kembali tajam)
             val paint = Paint().apply {
                 xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
@@ -116,8 +128,50 @@ object Bokeh {
         return t * t * (3f - 2f * t)
     }
 
-    /** Mengembalikan bitmap topeng (alpha = seberapa "latar" sebuah piksel), atau null kalau tidak ada orang. */
-    private fun personMask(src: Bitmap): Bitmap? {
+    /** Peta objek (0..1) seukuran sw x sh. Coba objek umum dulu, lalu orang, kalau gagal null. */
+    private fun foreground(src: Bitmap, sw: Int, sh: Int): FloatArray? {
+        val conf = subjectConf(src, sw, sh) ?: selfieConf(src, sw, sh) ?: return null
+        return refine(conf, sw, sh)
+    }
+
+    private fun coverageOk(c: FloatArray): Boolean {
+        var k = 0
+        for (v in c) if (v > 0.5f) k++
+        return k >= c.size * 0.02f && k <= c.size * 0.97f
+    }
+
+    /** AI 1: Subject Segmentation (objek apa pun: orang, botol, bunga, makanan, hewan...). */
+    private fun subjectConf(src: Bitmap, sw: Int, sh: Int): FloatArray? {
+        val seg = try {
+            SubjectSegmentation.getClient(
+                SubjectSegmenterOptions.Builder().enableForegroundConfidenceMask().build()
+            )
+        } catch (e: Throwable) {
+            return null
+        }
+        try {
+            val ref = AtomicReference<FloatBuffer?>(null)
+            val latch = CountDownLatch(1)
+            seg.process(InputImage.fromBitmap(src, 0))
+                .addOnSuccessListener { res -> ref.set(res.foregroundConfidenceMask); latch.countDown() }
+                .addOnFailureListener { latch.countDown() }
+            latch.await(15, TimeUnit.SECONDS)
+            val buf = ref.get() ?: return null
+            buf.rewind()
+            val n = sw * sh
+            if (buf.remaining() != n) return null
+            val arr = FloatArray(n)
+            buf.get(arr)
+            return if (coverageOk(arr)) arr else null
+        } catch (e: Throwable) {
+            return null
+        } finally {
+            seg.close()
+        }
+    }
+
+    /** AI 2 (cadangan): Selfie Segmentation, khusus orang. */
+    private fun selfieConf(src: Bitmap, sw: Int, sh: Int): FloatArray? {
         val segmenter = Segmentation.getClient(
             SelfieSegmenterOptions.Builder()
                 .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
@@ -131,11 +185,111 @@ object Bokeh {
                 .addOnFailureListener { latch.countDown() }
             latch.await(12, TimeUnit.SECONDS)
             val mask = ref.get() ?: return null
-            return maskToBitmap(mask)
+            val mw = mask.width
+            val mh = mask.height
+            val n = mw * mh
+            val buf = mask.buffer
+            buf.rewind()
+            if (buf.remaining() < n * 4) return null
+            val raw = FloatArray(n)
+            for (i in 0 until n) raw[i] = buf.getFloat()
+            val out = if (mw == sw && mh == sh) raw else resize(raw, mw, mh, sw, sh)
+            return if (coverageOk(out)) out else null
         } catch (e: Throwable) {
             return null
         } finally {
             segmenter.close()
+        }
+    }
+
+    /** Pertegas lalu haluskan tepi supaya rapi, tidak bergerigi. */
+    private fun refine(conf: FloatArray, w: Int, h: Int): FloatArray {
+        val a = FloatArray(conf.size)
+        for (i in a.indices) a[i] = smooth(conf[i], 0.3f, 0.7f)
+        boxBlurF(a, w, h, 1)
+        return a
+    }
+
+    private fun resize(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int): FloatArray {
+        val out = FloatArray(dw * dh)
+        for (y in 0 until dh) {
+            val fy = ((y + 0.5f) * sh / dh - 0.5f).coerceIn(0f, sh - 1f)
+            val y0 = fy.toInt()
+            val y1 = minOf(y0 + 1, sh - 1)
+            val ty = fy - y0
+            for (x in 0 until dw) {
+                val fx = ((x + 0.5f) * sw / dw - 0.5f).coerceIn(0f, sw - 1f)
+                val x0 = fx.toInt()
+                val x1 = minOf(x0 + 1, sw - 1)
+                val tx = fx - x0
+                val top = src[y0 * sw + x0] * (1f - tx) + src[y0 * sw + x1] * tx
+                val bot = src[y1 * sw + x0] * (1f - tx) + src[y1 * sw + x1] * tx
+                out[y * dw + x] = top * (1f - ty) + bot * ty
+            }
+        }
+        return out
+    }
+
+    /** Blur yang hanya mengambil warna latar (objek tidak ikut "bocor" jadi halo di pinggirnya). */
+    private fun maskedBlur(px: IntArray, fg: FloatArray, w: Int, h: Int, r: Int): Bitmap {
+        val n = w * h
+        val cr = FloatArray(n)
+        val cg = FloatArray(n)
+        val cb = FloatArray(n)
+        val cw = FloatArray(n)
+        for (i in 0 until n) {
+            val wt = 0.02f + 0.98f * (1f - fg[i])
+            val c = px[i]
+            cr[i] = ((c shr 16) and 0xFF) * wt
+            cg[i] = ((c shr 8) and 0xFF) * wt
+            cb[i] = (c and 0xFF) * wt
+            cw[i] = wt
+        }
+        boxBlurF(cr, w, h, r)
+        boxBlurF(cg, w, h, r)
+        boxBlurF(cb, w, h, r)
+        boxBlurF(cw, w, h, r)
+        val out = IntArray(n)
+        for (i in 0 until n) {
+            val d = cw[i]
+            val rr = (cr[i] / d).roundToInt().coerceIn(0, 255)
+            val gg = (cg[i] / d).roundToInt().coerceIn(0, 255)
+            val bb = (cb[i] / d).roundToInt().coerceIn(0, 255)
+            out[i] = (0xFF shl 24) or (rr shl 16) or (gg shl 8) or bb
+        }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun boxBlurF(a: FloatArray, w: Int, h: Int, r: Int) {
+        val tmp = FloatArray(a.size)
+        repeat(3) {
+            blurHF(a, tmp, w, h, r)
+            blurVF(tmp, a, w, h, r)
+        }
+    }
+
+    private fun blurHF(src: FloatArray, dst: FloatArray, w: Int, h: Int, r: Int) {
+        val div = (2 * r + 1).toFloat()
+        for (y in 0 until h) {
+            val row = y * w
+            var sum = 0f
+            for (i in -r..r) sum += src[row + i.coerceIn(0, w - 1)]
+            for (x in 0 until w) {
+                dst[row + x] = sum / div
+                sum += src[row + (x + r + 1).coerceAtMost(w - 1)] - src[row + (x - r).coerceAtLeast(0)]
+            }
+        }
+    }
+
+    private fun blurVF(src: FloatArray, dst: FloatArray, w: Int, h: Int, r: Int) {
+        val div = (2 * r + 1).toFloat()
+        for (x in 0 until w) {
+            var sum = 0f
+            for (i in -r..r) sum += src[i.coerceIn(0, h - 1) * w + x]
+            for (y in 0 until h) {
+                dst[y * w + x] = sum / div
+                sum += src[(y + r + 1).coerceAtMost(h - 1) * w + x] - src[(y - r).coerceAtLeast(0) * w + x]
+            }
         }
     }
 
