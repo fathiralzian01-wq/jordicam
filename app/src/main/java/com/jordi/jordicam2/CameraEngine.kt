@@ -184,6 +184,13 @@ class CameraEngine(private val context: Context) {
     // nama di watermark (disimpan permanen)
     var watermarkName by mutableStateOf(prefs.getString("wm_name", "") ?: "")
 
+    // tampilan (disimpan permanen): seberapa "liquid" kacanya (0..1) dan seberapa hitam latar di luar preview (0 = abu, 1 = hitam pekat)
+    var glassLiquid by mutableStateOf(prefs.getFloat("glass_liquid", 0.6f))
+    var backdropDark by mutableStateOf(prefs.getFloat("backdrop_dark", 1f))
+    fun saveLook() {
+        prefs.edit().putFloat("glass_liquid", glassLiquid).putFloat("backdrop_dark", backdropDark).apply()
+    }
+
     // ---------- Internal ----------
     private var texture: SurfaceTexture? = null
     private var resumed = false
