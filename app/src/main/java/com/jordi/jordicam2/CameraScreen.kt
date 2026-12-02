@@ -57,6 +57,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix as ComposeColorMatrix
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.platform.LocalConfiguration
@@ -246,13 +249,11 @@ half4 main(float2 coord) {
 }
 """
 
-private fun syncDepth(tv: TextureView, e: CameraEngine, mask: Bitmap?) {
-    if (Build.VERSION.SDK_INT < 33) return
-    val on = e.depth && (e.mode == CamMode.PHOTO || e.vkind == VideoKind.CINEMATIC)
+private fun depthEffect(tv: TextureView, e: CameraEngine, mask: Bitmap?): RenderEffect? {
     val vw = tv.width.toFloat()
     val vh = tv.height.toFloat()
-    if (!on || vw == 0f || vh == 0f || e.previewW == 0) { tv.setRenderEffect(null); return }
-    try {
+    if (vw == 0f || vh == 0f || e.previewW == 0) return null
+    return try {
         val blurPx = e.depthBlur * 0.06f * vw
         val shader: RuntimeShader
         if (mask != null) {
@@ -275,7 +276,24 @@ private fun syncDepth(tv: TextureView, e: CameraEngine, mask: Bitmap?) {
             shader.setFloatUniform("radius", rx, rx * 1.25f)
             shader.setFloatUniform("blur", blurPx)
         }
-        tv.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "image"))
+        RenderEffect.createRuntimeShaderEffect(shader, "image")
+    } catch (t: Throwable) { null }
+}
+
+/** Efek preview: blur latar (Android 13+) digabung dengan filter iPhone (Android 12+, hanya mode foto). */
+private fun syncDepth(tv: TextureView, e: CameraEngine, mask: Bitmap?) {
+    if (Build.VERSION.SDK_INT < 31) return
+    try {
+        val colorFx = if (e.filter != FilterFx.NONE && e.mode == CamMode.PHOTO)
+            RenderEffect.createColorFilterEffect(e.filter.colorFilter()) else null
+        val on = Build.VERSION.SDK_INT >= 33 && e.depth && (e.mode == CamMode.PHOTO || e.vkind == VideoKind.CINEMATIC)
+        val depthFx = if (on) depthEffect(tv, e, mask) else null
+        val fx = when {
+            colorFx != null && depthFx != null -> RenderEffect.createChainEffect(colorFx, depthFx)
+            colorFx != null -> colorFx
+            else -> depthFx
+        }
+        tv.setRenderEffect(fx)
     } catch (t: Throwable) {
         tv.setRenderEffect(null)
     }
@@ -301,6 +319,8 @@ private fun CameraScreenContent(engine: CameraEngine) {
     var showPro by remember { mutableStateOf(false) }
     var showAperture by remember { mutableStateOf(false) }
     var showWmDialog by remember { mutableStateOf(false) }
+    var showFilter by remember { mutableStateOf(false) }
+    var filterThumb by remember { mutableStateOf<Bitmap?>(null) }
     var histoBins by remember { mutableStateOf<FloatArray?>(null) }
     var countdown by remember { mutableStateOf(0) }
     val zoomJob = remember { arrayOfNulls<Job>(1) }
@@ -313,6 +333,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
     val fullVideo = video && engine.vratioEff == VideoRatio.R169
     // tinggi panel yang menempel di atas tombol rana (zoom ikut naik supaya tidak tertimpa)
     val dockH = when {
+        showFilter && !video -> 150.dp
         showDepth && !video -> 200.dp
         showPro && engine.pro && !video -> 230.dp
         showQuality && video && !engine.recording -> 190.dp
@@ -321,7 +342,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
     }
     val dockLift by animateDpAsState(dockH, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessLow), label = "dockLift")
 
-    fun closeOverlays() { showPanel = false; showEv = false; showQuality = false; showDial = false; showPro = false }
+    fun closeOverlays() { showPanel = false; showEv = false; showQuality = false; showDial = false; showPro = false; showFilter = false }
 
     fun shoot() {
         engine.takePhoto()
@@ -363,6 +384,15 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 if (frame != null) { histoBins = histogramOf(frame); frame.recycle() }
             }
             delay(300)
+        }
+    }
+    // miniatur filter: ambil satu gambar kecil dari preview saat panel filter dibuka
+    LaunchedEffect(showFilter) {
+        if (showFilter) {
+            val tv = textureHolder[0]
+            if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                filterThumb = try { tv.getBitmap(120, (120 * tv.height / tv.width.toFloat()).roundToInt().coerceAtLeast(1)) } catch (_: Throwable) { null }
+            }
         }
     }
     // dial zoom menutup sendiri setelah 2,8 detik tanpa disentuh
@@ -475,7 +505,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
                         detectTapGestures(
                             onLongPress = { engine.debugOn = !engine.debugOn },
                             onTap = { pos ->
-                                if (showPanel || showQuality || showEv || showDial || showPro) {
+                                if (showPanel || showQuality || showEv || showDial || showPro || showFilter) {
                                     closeOverlays()
                                 } else if (engine.canFocus || engine.depth) {
                                     // posisi sentuhan -> posisi pada gambar (membalik crop/skala preview)
@@ -556,6 +586,11 @@ private fun CameraScreenContent(engine: CameraEngine) {
                         color = if (engine.heic) Yellow else Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
                         modifier = Modifier.bounceClick { if (engine.heicOk) engine.toggleFormat() }
                     )
+                    Text(
+                        "FX", color = if (engine.filter != FilterFx.NONE) Yellow else Color.White,
+                        fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.bounceClick { showFilter = !showFilter; showDepth = false; showEv = false; showPro = false }
+                    )
                 }
                 if (engine.hasFlash) {
                     TopGlyph(engine.flash != FlashMode.OFF, { engine.cycleFlash() }) { t -> FlashIcon(t, engine.flash, 24.dp) }
@@ -622,7 +657,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
 
         // ---------- Kontrol bawah ----------
         AnimatedVisibility(
-            visible = !showPanel,
+            visible = !showPanel && !showWmDialog,
             modifier = Modifier.align(Alignment.BottomCenter),
             enter = fadeIn(), exit = fadeOut()
         ) {
@@ -631,6 +666,9 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 // ---------- Panel yang menempel di atas tombol rana ----------
+                AnimatedVisibility(visible = showFilter && !video, enter = liquidEnterBottom(), exit = liquidExitBottom()) {
+                    Column { FilterPanel(engine, filterThumb) { showFilter = false }; Spacer(Modifier.height(14.dp)) }
+                }
                 AnimatedVisibility(visible = showDepth && !video, enter = liquidEnterBottom(), exit = liquidExitBottom()) {
                     Column { DepthPanel(engine) { showDepth = false }; Spacer(Modifier.height(14.dp)) }
                 }
@@ -734,7 +772,9 @@ private fun CameraScreenContent(engine: CameraEngine) {
                                 }
                                 ModeCapsule(
                                     engine,
-                                    onPortrait = { already -> showDepth = if (already) !showDepth else true; showEv = false },
+                                    onPortrait = { already -> showDepth = if (already) !showDepth else true; showEv = false; showPro = false; showFilter = false },
+                                    onPro = { on -> showPro = on; if (on) { showDepth = false; showEv = false; showQuality = false; showFilter = false } },
+                                    onUnsupported = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() },
                                     modifier = Modifier.weight(1f).padding(horizontal = 12.dp)
                                 )
                                 val flipRot by animateFloatAsState(if (engine.front) 180f else 0f, tween(450), label = "flipRot")
@@ -765,24 +805,18 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 onExposure = { showPanel = false; showEv = true; showDepth = false },
                 onDepth = { engine.depth = !engine.depth; showPanel = false; showDepth = engine.depth; showEv = false },
                 onPro = { engine.togglePro(); showPanel = false; showPro = engine.pro; showDepth = false; showEv = false },
-                onWatermarkEdit = { showWmDialog = true }
+                onFilter = { showPanel = false; showFilter = true; showDepth = false; showEv = false; showPro = false },
+                onWatermarkEdit = { showPanel = false; showWmDialog = true }
             )
         }
 
-        if (showWmDialog) {
-            var text by remember { mutableStateOf(engine.watermarkName) }
-            AlertDialog(
-                onDismissRequest = { showWmDialog = false },
-                title = { Text("Nama di watermark") },
-                text = {
-                    OutlinedTextField(
-                        value = text, onValueChange = { text = it.take(40) }, singleLine = true,
-                        placeholder = { Text("mis. Jordi") }
-                    )
-                },
-                confirmButton = { TextButton(onClick = { engine.updateWatermarkName(text); showWmDialog = false }) { Text("Simpan") } },
-                dismissButton = { TextButton(onClick = { showWmDialog = false }) { Text("Batal") } }
-            )
+        AnimatedVisibility(
+            visible = showWmDialog,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = fadeIn(tween(200)) + slideInVertically(spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessLow)) { it / 2 },
+            exit = fadeOut(tween(160)) + slideOutVertically(tween(220)) { it / 2 }
+        ) {
+            WatermarkPanel(engine) { showWmDialog = false }
         }
     }
 }
@@ -936,16 +970,24 @@ private fun ModeItem(label: String, sel: Boolean, onPlaced: (LayoutCoordinates) 
 
 /**
  * Bar mode ala iOS: kapsul lebar tetap, mode terpilih selalu di tengah, mode di kiri/kanannya
- * terpotong di tepi kapsul (tidak tampil penuh). Urutan: SINEMATIK · VIDEO · FOTO · POTRET.
+ * terpotong di tepi kapsul (tidak tampil penuh). Urutan: LAPSE · SLO-MO · SINEMATIK · VIDEO · FOTO · POTRET · PRO.
  */
 @Composable
-private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit, modifier: Modifier = Modifier) {
+private fun ModeCapsule(
+    engine: CameraEngine, onPortrait: (Boolean) -> Unit, onPro: (Boolean) -> Unit, onUnsupported: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
     val inVideo = engine.mode == CamMode.VIDEO
     val l = LocalGlass.current.liquid
-    val labels = remember { listOf("SINEMATIK", "VIDEO", "FOTO", "POTRET") }
+    val labels = remember { listOf("LAPSE", "SLO-MO", "SINEMATIK", "VIDEO", "FOTO", "POTRET", "PRO") }
     val sel = when {
-        inVideo && engine.vkind == VideoKind.CINEMATIC -> "SINEMATIK"
-        inVideo -> "VIDEO"
+        inVideo -> when (engine.vkind) {
+            VideoKind.CINEMATIC -> "SINEMATIK"
+            VideoKind.SLOMO -> "SLO-MO"
+            VideoKind.TIMELAPSE -> "LAPSE"
+            else -> "VIDEO"
+        }
+        engine.pro && engine.proOk -> "PRO"
         engine.depth -> "POTRET"
         else -> "FOTO"
     }
@@ -963,18 +1005,33 @@ private fun ModeCapsule(engine: CameraEngine, onPortrait: (Boolean) -> Unit, mod
     }
     fun pick(label: String) {
         if (engine.recording) return
+        fun leavePro() { if (engine.pro) engine.togglePro(); onPro(false) }
         when (label) {
-            "SINEMATIK" -> engine.selectVideo(true)
-            "VIDEO" -> { engine.depth = false; engine.selectVideo(false) }
-            "FOTO" -> { engine.depth = false; engine.changeMode(CamMode.PHOTO) }
-            else -> {
-                val already = !inVideo && engine.depth
+            "LAPSE" -> { engine.depth = false; leavePro(); engine.selectKind(VideoKind.TIMELAPSE) }
+            "SLO-MO" -> {
+                engine.depth = false; leavePro()
+                if (!engine.selectKind(VideoKind.SLOMO)) onUnsupported("Slo-mo tidak didukung kamera ini")
+            }
+            "SINEMATIK" -> { leavePro(); engine.selectVideo(true) }
+            "VIDEO" -> { engine.depth = false; leavePro(); engine.selectKind(VideoKind.NORMAL) }
+            "FOTO" -> { engine.depth = false; leavePro(); engine.changeMode(CamMode.PHOTO) }
+            "POTRET" -> {
+                val already = !inVideo && engine.depth && !engine.pro
+                leavePro()
                 if (!already) {
                     if (engine.heic) engine.toggleFormat()
                     engine.depth = true
                     engine.changeMode(CamMode.PHOTO)
                 }
                 onPortrait(already)
+            }
+            else -> { // PRO
+                if (!engine.proOk) { onUnsupported("Mode Pro tidak didukung kamera ini"); return }
+                engine.depth = false
+                if (engine.hdr) engine.toggleHdr()
+                engine.changeMode(CamMode.PHOTO)
+                if (!engine.pro) engine.togglePro()
+                onPro(true)
             }
         }
     }
@@ -1135,6 +1192,7 @@ private fun SettingsPanel(
     onExposure: () -> Unit,
     onDepth: () -> Unit,
     onPro: () -> Unit,
+    onFilter: () -> Unit,
     onWatermarkEdit: () -> Unit
 ) {
     val maxH = (LocalConfiguration.current.screenHeightDp * 0.66f).dp
@@ -1166,7 +1224,7 @@ private fun SettingsPanel(
             }
         },
         {
-            Tile("STYLES", engine.styleIdx != 0, engine.effects.size > 1, { engine.cycleStyle() }) { tint ->
+            Tile("FILTER", engine.filter != FilterFx.NONE, !video, onFilter) { tint ->
                 StylesIcon(tint, 28.dp)
             }
         },
@@ -1212,8 +1270,8 @@ private fun SettingsPanel(
         {
             Tile(
                 "MARK", engine.watermark, !video,
-                { if (!engine.watermark && engine.watermarkName.isBlank()) onWatermarkEdit(); engine.watermark = !engine.watermark },
-                onLongClick = onWatermarkEdit
+                onWatermarkEdit,
+                onLongClick = { engine.watermark = !engine.watermark }
             ) { tint ->
                 Icon(Icons.Rounded.BrandingWatermark, null, tint = tint, modifier = Modifier.size(26.dp))
             }
@@ -1274,7 +1332,7 @@ private fun SettingsPanel(
             LookSlider("Kegelapan kaca (hitam)", engine.glassDark, { engine.glassDark = it }) { engine.saveLook() }
             LookSlider("Latar rasio (abu → hitam)", engine.backdropDark, { engine.backdropDark = it }) { engine.saveLook() }
             Spacer(Modifier.height(8.dp))
-            SmallChip("✎  Nama watermark: " + engine.watermarkName.ifBlank { "JordiCam" }, false, true, onWatermarkEdit)
+            SmallChip("✎  Watermark: " + (if (engine.watermark) engine.wmStyle.label else "Off"), false, true, onWatermarkEdit)
             Spacer(Modifier.height(6.dp))
         }
     }
@@ -1576,5 +1634,125 @@ private fun QualityPanel(engine: CameraEngine) {
                 }
             }
         }
+    }
+}
+
+
+/** Panel filter ala iPhone: baris miniatur yang bisa digeser, filter terpilih diberi bingkai putih. */
+@Composable
+private fun FilterPanel(engine: CameraEngine, thumb: Bitmap?, onClose: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp).liquidGlass(RoundedCornerShape(28.dp)).padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.bounceClick(onClick = onClose).size(32.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.18f)),
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Rounded.Close, null, tint = Color.White, modifier = Modifier.size(18.dp)) }
+            Text(
+                "FILTER", Modifier.weight(1f), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                letterSpacing = 1.5.sp, textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.size(32.dp))
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterFx.values().forEach { fx ->
+                val sel = engine.filter == fx
+                Column(Modifier.bounceClick { engine.filter = fx }, horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        Modifier.size(58.dp).clip(RoundedCornerShape(10.dp))
+                            .background(Color.DarkGray)
+                            .border(if (sel) 2.dp else 0.dp, if (sel) Color.White else Color.Transparent, RoundedCornerShape(10.dp))
+                    ) {
+                        if (thumb != null) {
+                            Image(
+                                thumb.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
+                                colorFilter = ColorFilter.colorMatrix(ComposeColorMatrix(fx.matrix().array))
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        fx.label, color = if (sel) Yellow else Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, modifier = Modifier.widthIn(max = 66.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Panel watermark: On/Off, gaya (Glass / Frame / Polaroid), teks Auto atau Custom, tinggi/lebar/kebulatan. */
+@Composable
+private fun WatermarkPanel(engine: CameraEngine, onClose: () -> Unit) {
+    var text by remember { mutableStateOf(engine.watermarkName) }
+    val maxH = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
+    Column(
+        Modifier.fillMaxWidth().navigationBarsPadding().padding(10.dp)
+            .liquidGlass(RoundedCornerShape(36.dp), 1.6f).padding(16.dp)
+            .heightIn(max = maxH).verticalScroll(rememberScrollState()),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.bounceClick(onClick = onClose).size(40.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.15f)),
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Rounded.Close, null, tint = Color.White, modifier = Modifier.size(20.dp)) }
+            Text(
+                "WATERMARK", Modifier.weight(1f), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                letterSpacing = 2.sp, textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.size(40.dp))
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(if (engine.watermark) "On" else "Off", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(32.dp)) {
+            Box(Modifier.bounceClick { engine.watermark = true }.size(48.dp), contentAlignment = Alignment.Center) {
+                Icon(Icons.Rounded.BrandingWatermark, null, tint = if (engine.watermark) Yellow else Color.White, modifier = Modifier.size(32.dp))
+            }
+            Box(Modifier.bounceClick { engine.watermark = false }.size(48.dp), contentAlignment = Alignment.Center) {
+                Icon(Icons.Rounded.Close, null, tint = if (!engine.watermark) Yellow else Color.White, modifier = Modifier.size(32.dp))
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            WmStyle.values().forEach { st ->
+                SmallChip(st.label, engine.wmStyle == st, true) { engine.wmStyle = st; engine.watermark = true; engine.saveWm() }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SmallChip("Auto", !engine.wmCustom, true) { engine.wmCustom = false; engine.saveWm() }
+            SmallChip("Custom", engine.wmCustom, true) { engine.wmCustom = true; engine.saveWm() }
+        }
+        if (engine.wmCustom) {
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = text, onValueChange = { text = it.take(40) }, singleLine = true,
+                    placeholder = { Text("Teks watermark") }, modifier = Modifier.weight(1f)
+                )
+                SmallChip("Save", false, true) { engine.updateWatermarkName(text); engine.watermark = true }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        LookSlider("HEIGHT", engine.wmHeight, { engine.wmHeight = it }) { engine.saveWm() }
+        if (engine.wmStyle == WmStyle.GLASS) {
+            LookSlider("WIDTH", engine.wmWidth, { engine.wmWidth = it }) { engine.saveWm() }
+            LookSlider("ROUNDNESS", engine.wmRound, { engine.wmRound = it }) { engine.saveWm() }
+        } else {
+            Text(
+                "Width and roundness apply to the Glass style only", color = Color.White.copy(alpha = 0.6f),
+                fontSize = 12.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        SmallChip("RESET", false, true) { engine.resetWm() }
+        Spacer(Modifier.height(4.dp))
     }
 }
