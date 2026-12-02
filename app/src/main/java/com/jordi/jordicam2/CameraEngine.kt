@@ -222,6 +222,10 @@ class CameraEngine(private val context: Context) {
     private var mainId = ""
     private var ultraId: String? = null
     @Volatile private var ultraActive = false
+    /** true = ultra-wide adalah kamera FISIK di dalam kamera logis utama (tidak bisa dibuka langsung, harus lewat physicalCameraId). */
+    @Volatile private var ultraViaLogical = false
+    private var ultraPhysIds: Set<String> = emptySet()
+    private val usePhysical: Boolean get() = ultraActive && ultraViaLogical && !front && ultraId != null && Build.VERSION.SDK_INT >= 28
     private var camZoomMin = 1f
     private var camZoomMax = 1f
     private var vSizes: Set<Pair<Int, Int>> = emptySet()
@@ -663,7 +667,8 @@ class CameraEngine(private val context: Context) {
             manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == wanted
         } ?: return
         if (!front && mainId != mainPick) { mainId = mainPick; detectUltra(mainPick) }
-        val id = if (!front && ultraActive) (ultraId ?: mainPick) else mainPick
+        // ultra-wide fisik: buka kamera logis utama, ultra-wide diambil lewat physicalCameraId di session
+        val id = if (!front && ultraActive && !ultraViaLogical) (ultraId ?: mainPick) else mainPick
         val c = manager.getCameraCharacteristics(id)
         chars = c
         sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
@@ -731,12 +736,12 @@ class CameraEngine(private val context: Context) {
                 override fun onDisconnected(d: CameraDevice) { d.close(); device = null }
                 override fun onError(d: CameraDevice, error: Int) {
                     Log.e(tag, "camera error $error"); d.close(); device = null
-                    if (id != mainPick) fallbackFromUltra()
+                    if (id != mainPick) onUltraOpenFailed()
                 }
             }, handler)
         } catch (e: Exception) {
             Log.e(tag, "openCamera", e)
-            if (id != mainPick) fallbackFromUltra()
+            if (id != mainPick) onUltraOpenFailed()
         }
     }
 
@@ -772,39 +777,74 @@ class CameraEngine(private val context: Context) {
 
     private fun detectUltra(mainPick: String) {
         ultraId = null
+        ultraViaLogical = false
+        ultraPhysIds = emptySet()
         camReport = buildCamReport()
         try {
-            val mainEq = eqFocal(manager.getCameraCharacteristics(mainPick)) ?: return
+            val mainChars = manager.getCameraCharacteristics(mainPick)
+            val physIds: Set<String> = if (Build.VERSION.SDK_INT >= 28) mainChars.physicalCameraIds else emptySet()
+            ultraPhysIds = physIds
+            val listed = manager.cameraIdList.toSet()
+
+            // panjang fokus acuan = kamera utama. Kamera logis bisa mencantumkan beberapa lensa,
+            // jadi ambil lensa fisik yang paling dekat ke ~26mm setara (kamera utama biasanya begitu).
+            val physEq = physIds.mapNotNull { pid ->
+                val cc = try { manager.getCameraCharacteristics(pid) } catch (_: Exception) { null }
+                cc?.let { eqFocal(it) }?.let { pid to it }
+            }.toMap()
+            val mainEq = (if (physEq.isNotEmpty()) physEq.values.minByOrNull { abs(it - 26f) } else null)
+                ?: eqFocal(mainChars) ?: return
+
             var best: String? = null
             var bestEq = mainEq * 0.75f
-            val cands = LinkedHashSet<String>(manager.cameraIdList.toList())
+            val cands = LinkedHashSet<String>()
+            cands.addAll(listed)
+            cands.addAll(physIds)
             for (n in 2..9) cands.add(n.toString())   // coba ID tersembunyi (sebagian ponsel masih mengizinkan)
             for (cid in cands) {
                 if (cid == mainPick) continue
                 val cc = try { manager.getCameraCharacteristics(cid) } catch (_: Exception) { continue }
                 if (cc.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
-                val cl = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
-                if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE !in cl) continue
-                val jpeg = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.JPEG)
-                if (jpeg == null || jpeg.none { it.width.toLong() * it.height >= 4_000_000L }) continue
-                val eq = eqFocal(cc) ?: continue
+                // kamera fisik di dalam kamera logis tidak perlu lolos pemeriksaan kemampuan (ia hanya jadi sumber stream)
+                if (cid !in physIds) {
+                    val cl = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                    if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE !in cl) continue
+                    val jpeg = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.JPEG)
+                    if (jpeg == null || jpeg.none { it.width.toLong() * it.height >= 4_000_000L }) continue
+                }
+                val eq = physEq[cid] ?: eqFocal(cc) ?: continue
                 if (eq < bestEq) { bestEq = eq; best = cid }
             }
             ultraId = best
-            Log.i(tag, "ultra-wide: $best (utama ${mainEq}mm)")
+            // tidak ada di daftar kamera yang boleh dibuka aplikasi, tapi ada sebagai kamera fisik -> lewat kamera logis
+            ultraViaLogical = best != null && best !in listed && best in physIds && Build.VERSION.SDK_INT >= 28
+            camReport += "\nultra=$best viaLogical=$ultraViaLogical (utama ${"%.0f".format(Locale.US, mainEq)}mm)"
+            Log.i(tag, "ultra-wide: $best viaLogical=$ultraViaLogical (utama ${mainEq}mm)")
         } catch (e: Exception) {
             Log.e(tag, "detectUltra", e)
+        }
+    }
+
+    /** Ultra-wide gagal dibuka langsung: coba lewat kamera logis (physicalCameraId), kalau sudah dicoba matikan 0,5x. */
+    private fun onUltraOpenFailed() {
+        val u = ultraId
+        if (u != null && !ultraViaLogical && u in ultraPhysIds && Build.VERSION.SDK_INT >= 28) {
+            ultraViaLogical = true
+            handler.post { closeCamera(); openCamera() }
+        } else {
+            fallbackFromUltra()
         }
     }
 
     /** Kamera ultra-wide gagal dibuka: matikan 0,5x dan kembali ke kamera utama. */
     private fun fallbackFromUltra() {
         ultraId = null
+        ultraViaLogical = false
         ultraOk = false
         ultraActive = false
         zoomMin = 1f
         zoom = 1f
-        handler.post { openCamera() }
+        handler.post { closeCamera(); openCamera() }
     }
 
     private fun closeCamera() {
@@ -975,10 +1015,12 @@ class CameraEngine(private val context: Context) {
         previewSurface = ps
         if (hs != null) { startHighSpeedSession(dev, ps, recorder!!.surface, myGen); return }
 
+        val phys = usePhysical
+        fun cfg(sf: Surface) = OutputConfiguration(sf).also { if (phys) it.setPhysicalCameraId(ultraId) }
         val outs = ArrayList<OutputConfiguration>()
-        outs += OutputConfiguration(ps)
-        outs += OutputConfiguration(if (mode == CamMode.VIDEO) recorder!!.surface else imageReader!!.surface)
-        liveSurface?.let { outs += OutputConfiguration(it) }
+        outs += cfg(ps)
+        outs += cfg(if (mode == CamMode.VIDEO) recorder!!.surface else imageReader!!.surface)
+        liveSurface?.let { outs += cfg(it) }
         try {
             dev.createCaptureSession(SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR, outs, executor,
@@ -990,6 +1032,7 @@ class CameraEngine(private val context: Context) {
                     }
                     override fun onConfigureFailed(s: CameraCaptureSession) {
                         Log.e(tag, "Konfigurasi session gagal")
+                        if (myGen == gen && phys && liveRec == null) { fallbackFromUltra(); return }   // ponsel tidak mengizinkan stream ultra-wide fisik
                         if (myGen == gen && mode == CamMode.PHOTO && liveRec != null) {
                             live = false   // perangkat tidak mendukung 3 stream sekaligus
                             startSession()
