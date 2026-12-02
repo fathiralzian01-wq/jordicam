@@ -114,6 +114,8 @@ class CameraEngine(private val context: Context) {
     var zoomMin by mutableStateOf(1f)
     var zoomMax by mutableStateOf(1f)
     var recording by mutableStateOf(false)
+    /** true selama video Sinematik sedang diberi bokeh (setelah rekaman berhenti). */
+    var cineBusy by mutableStateOf(false)
     var recStartMs by mutableStateOf(0L)
     var thumb by mutableStateOf<Bitmap?>(null)
     var previewW by mutableStateOf(4)
@@ -551,6 +553,12 @@ class CameraEngine(private val context: Context) {
     private fun depthParams(): DepthParams? =
         if (depth && mode == CamMode.PHOTO && imageFmt == ImageFormat.JPEG)
             DepthParams(subjectU, subjectV, depthBlur, depthArea, sensorOrientation, wmText())
+        else null
+
+    /** Parameter bokeh untuk video Sinematik (null kalau bokeh mati / bukan mode Sinematik). */
+    private fun videoDepthParams(): DepthParams? =
+        if (depth && vkind == VideoKind.CINEMATIC && Build.VERSION.SDK_INT >= 33)
+            DepthParams(subjectU, subjectV, depthBlur, depthArea, sensorOrientation, null)
         else null
 
     private fun processDepth(bytes: ByteArray, p: DepthParams?): ByteArray {
@@ -1325,7 +1333,9 @@ class CameraEngine(private val context: Context) {
         try { recorder?.stop() } catch (_: RuntimeException) { ok = false } // terlalu singkat
         releaseRecorder()
         tempFile = null
-        if (ok && f != null) io.execute { saveVideo(f) } else f?.delete()
+        // ambil parameter bokeh SEKARANG (sebelum sesi di-restart / mode berubah)
+        val cine = if (ok && f != null) videoDepthParams() else null
+        if (ok && f != null) io.execute { if (cine != null) saveCinematic(f, cine) else saveVideo(f) } else f?.delete()
         if (restart) startSession()
     }
 
@@ -1419,6 +1429,24 @@ class CameraEngine(private val context: Context) {
         cv.clear(); cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
         resolver.update(uri, cv, null, null)
         publish(uri, mime)
+    }
+
+    /** Beri bokeh ke video hasil rekam lalu simpan ke galeri. Kalau gagal, simpan video asli. */
+    private fun saveCinematic(f: File, p: DepthParams) {
+        cineBusy = true
+        val out = try {
+            CineBokeh.process(f, p)
+        } catch (t: Throwable) {
+            Log.e(tag, "cinebokeh", t); null
+        } finally {
+            cineBusy = false
+        }
+        if (out != null) {
+            f.delete()
+            saveVideo(out)      // saveVideo menghapus file out setelah disalin ke galeri
+        } else {
+            saveVideo(f)        // cadangan: video asli (tanpa bokeh)
+        }
     }
 
     private fun saveVideo(f: File) {
