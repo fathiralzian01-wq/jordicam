@@ -754,7 +754,9 @@ class CameraEngine(private val context: Context) {
 
     /** Daftar semua kamera yang terlihat oleh aplikasi (untuk diagnosa 0,5×). Tampil di info debug. */
     private fun buildCamReport(): String = try {
-        manager.cameraIdList.joinToString("\n") { id ->
+        (manager.cameraIdList.toList() + (2..9).map { it.toString() }.filter { it !in manager.cameraIdList }.filter {
+            try { manager.getCameraCharacteristics(it); true } catch (_: Exception) { false }
+        }).joinToString("\n") { id ->
             val c = manager.getCameraCharacteristics(id)
             val face = if (c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) "B" else "F"
             val eq = eqFocal(c)?.let { String.format(java.util.Locale.US, "%.0fmm", it) } ?: "?"
@@ -775,9 +777,11 @@ class CameraEngine(private val context: Context) {
             val mainEq = eqFocal(manager.getCameraCharacteristics(mainPick)) ?: return
             var best: String? = null
             var bestEq = mainEq * 0.75f
-            for (cid in manager.cameraIdList) {
+            val cands = LinkedHashSet<String>(manager.cameraIdList.toList())
+            for (n in 2..9) cands.add(n.toString())   // coba ID tersembunyi (sebagian ponsel masih mengizinkan)
+            for (cid in cands) {
                 if (cid == mainPick) continue
-                val cc = manager.getCameraCharacteristics(cid)
+                val cc = try { manager.getCameraCharacteristics(cid) } catch (_: Exception) { continue }
                 if (cc.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
                 val cl = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
                 if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE !in cl) continue
