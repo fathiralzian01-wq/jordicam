@@ -100,6 +100,9 @@ class CameraEngine(private val context: Context) {
     private val handler = Handler(thread.looper)
     private val executor = Executor { handler.post(it) }
     private val io = Executors.newSingleThreadExecutor()
+    /** Khusus pemrosesan bokeh video yang lama, supaya penyimpanan foto di [io] tidak ikut menunggu. */
+    private val cineIo = Executors.newSingleThreadExecutor()
+    private var cineJobs = 0
     private val prefs = context.getSharedPreferences("jordicam", Context.MODE_PRIVATE)
 
     // ---------- State untuk UI (baca saja dari UI) ----------
@@ -1431,25 +1434,34 @@ class CameraEngine(private val context: Context) {
         publish(uri, mime)
     }
 
-    /** Beri bokeh ke video hasil rekam lalu simpan ke galeri. Kalau gagal, simpan video asli. */
+    /**
+     * Video Sinematik: video asli LANGSUNG disimpan ke galeri (supaya tidak pernah hilang),
+     * lalu bokeh diproses di thread terpisah. Kalau berhasil, versi bokeh disimpan dan yang asli dihapus.
+     */
     private fun saveCinematic(f: File, p: DepthParams) {
-        cineBusy = true
-        val out = try {
-            CineBokeh.process(f, p)
-        } catch (t: Throwable) {
-            Log.e(tag, "cinebokeh", t); null
-        } finally {
-            cineBusy = false
-        }
-        if (out != null) {
+        val orig = saveVideo(f, keep = true)
+        cineIo.execute {
+            synchronized(this) { cineJobs++; cineBusy = true }
+            val deadline = SystemClock.elapsedRealtime() + 5 * 60_000L   // batas waktu 5 menit
+            val out = try {
+                CineBokeh.process(f, p, isCancelled = { SystemClock.elapsedRealtime() > deadline })
+            } catch (t: Throwable) {
+                Log.e(tag, "cinebokeh", t); null
+            }
+            if (out != null) {
+                val uri = saveVideo(out)
+                if (uri != null && orig != null) {
+                    try { context.contentResolver.delete(orig, null, null) } catch (t: Throwable) { Log.e(tag, "hapus asli", t) }
+                }
+            } else {
+                Log.e(tag, "cinebokeh gagal/timeout, video asli dipertahankan")
+            }
             f.delete()
-            saveVideo(out)      // saveVideo menghapus file out setelah disalin ke galeri
-        } else {
-            saveVideo(f)        // cadangan: video asli (tanpa bokeh)
+            synchronized(this) { cineJobs--; cineBusy = cineJobs > 0 }
         }
     }
 
-    private fun saveVideo(f: File) {
+    private fun saveVideo(f: File, keep: Boolean = false): Uri? {
         val cv = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "${stamp()}.mp4")
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
@@ -1458,12 +1470,13 @@ class CameraEngine(private val context: Context) {
         }
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
-        if (uri == null) { f.delete(); return }
+        if (uri == null) { if (!keep) f.delete(); return null }
         resolver.openOutputStream(uri)?.use { out -> f.inputStream().use { it.copyTo(out) } }
         cv.clear(); cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
         resolver.update(uri, cv, null, null)
-        f.delete()
+        if (!keep) f.delete()
         publish(uri, "video/mp4")
+        return uri
     }
 
     private fun publish(uri: Uri, mime: String) {
