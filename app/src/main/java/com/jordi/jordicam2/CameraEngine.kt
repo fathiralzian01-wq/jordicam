@@ -33,6 +33,7 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
+import android.widget.Toast
 import android.util.Range
 import android.util.Size
 import android.view.Surface
@@ -563,6 +564,8 @@ class CameraEngine(private val context: Context) {
         if (depth && vkind == VideoKind.CINEMATIC && Build.VERSION.SDK_INT >= 33)
             DepthParams(subjectU, subjectV, depthBlur, depthArea, sensorOrientation, null)
         else null
+
+    private fun toast(msg: String) = handler.post { Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
 
     private fun processDepth(bytes: ByteArray, p: DepthParams?): ByteArray {
         if (p == null) {
@@ -1338,6 +1341,9 @@ class CameraEngine(private val context: Context) {
         tempFile = null
         // ambil parameter bokeh SEKARANG (sebelum sesi di-restart / mode berubah)
         val cine = if (ok && f != null) videoDepthParams() else null
+        if (ok && f != null && cine == null && vkind == VideoKind.CINEMATIC) {
+            toast("Bokeh video TIDAK diproses: bokeh=" + (if (depth) "ON" else "OFF") + ", Android=" + Build.VERSION.SDK_INT + " (butuh 33+)")
+        }
         if (ok && f != null) io.execute { if (cine != null) saveCinematic(f, cine) else saveVideo(f) } else f?.delete()
         if (restart) startSession()
     }
@@ -1442,6 +1448,7 @@ class CameraEngine(private val context: Context) {
         val orig = saveVideo(f, keep = true)
         cineIo.execute {
             synchronized(this) { cineJobs++; cineBusy = true }
+            toast("Memproses bokeh sinematik…")
             val deadline = SystemClock.elapsedRealtime() + 5 * 60_000L   // batas waktu 5 menit
             val out = try {
                 CineBokeh.process(f, p, isCancelled = { SystemClock.elapsedRealtime() > deadline })
@@ -1449,12 +1456,14 @@ class CameraEngine(private val context: Context) {
                 Log.e(tag, "cinebokeh", t); null
             }
             if (out != null) {
+                toast("Bokeh sinematik selesai")
                 val uri = saveVideo(out)
                 if (uri != null && orig != null) {
                     try { context.contentResolver.delete(orig, null, null) } catch (t: Throwable) { Log.e(tag, "hapus asli", t) }
                 }
             } else {
-                Log.e(tag, "cinebokeh gagal/timeout, video asli dipertahankan")
+                Log.e(tag, "cinebokeh gagal: " + CineBokeh.lastError)
+                toast("Bokeh video gagal: " + CineBokeh.lastError)
             }
             f.delete()
             synchronized(this) { cineJobs--; cineBusy = cineJobs > 0 }
