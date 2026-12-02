@@ -183,6 +183,19 @@ class CameraEngine(private val context: Context) {
 
     // nama di watermark (disimpan permanen)
     var watermarkName by mutableStateOf(prefs.getString("wm_name", "") ?: "")
+    var wmStyle by mutableStateOf(runCatching { WmStyle.valueOf(prefs.getString("wm_style", "FRAME") ?: "FRAME") }.getOrDefault(WmStyle.FRAME))
+    var wmCustom by mutableStateOf(prefs.getBoolean("wm_custom", false))     // false = otomatis (model + tanggal)
+    var wmHeight by mutableStateOf(prefs.getFloat("wm_h", 0.5f))
+    var wmWidth by mutableStateOf(prefs.getFloat("wm_w", 0.8f))
+    var wmRound by mutableStateOf(prefs.getFloat("wm_r", 0.5f))
+    fun saveWm() {
+        prefs.edit().putString("wm_style", wmStyle.name).putBoolean("wm_custom", wmCustom)
+            .putFloat("wm_h", wmHeight).putFloat("wm_w", wmWidth).putFloat("wm_r", wmRound).apply()
+    }
+    fun resetWm() { wmHeight = 0.5f; wmWidth = 0.8f; wmRound = 0.5f; saveWm() }
+
+    // filter ala iPhone (preview + foto yang disimpan)
+    var filter by mutableStateOf(FilterFx.NONE)
 
     // tampilan (disimpan permanen): seberapa "liquid" kacanya (0..1) dan seberapa hitam latar di luar preview (0 = abu, 1 = hitam pekat)
     var glassLiquid by mutableStateOf(prefs.getFloat("glass_liquid", 0.6f))
@@ -367,6 +380,17 @@ class CameraEngine(private val context: Context) {
         else if (changed) handler.post { startSession() }
     }
 
+    /** Pilih jenis video (VIDEO / SINEMATIK / SLO-MO / LAPSE). false kalau tidak didukung ponsel. */
+    fun selectKind(k: VideoKind): Boolean {
+        if (recording) return true
+        if (k == VideoKind.SLOMO && slomoOptions.isEmpty()) return false
+        val changed = k != vkind
+        vkind = k
+        if (mode != CamMode.VIDEO) changeMode(CamMode.VIDEO)
+        else if (changed) handler.post { startSession() }
+        return true
+    }
+
     fun updateWatermarkName(n: String) {
         watermarkName = n.trim().take(40)
         prefs.edit().putString("wm_name", watermarkName).apply()
@@ -532,21 +556,31 @@ class CameraEngine(private val context: Context) {
     private fun processDepth(bytes: ByteArray, p: DepthParams?): ByteArray {
         if (p == null) {
             // tanpa bokeh: tetap bersihkan bintik warna
-            return try { Denoise.jpeg(bytes, wmText()) ?: bytes } catch (t: Throwable) { bytes }
+            return stamped(try { Denoise.jpeg(bytes, wmText()) ?: bytes } catch (t: Throwable) { bytes })
         }
-        return try {
+        return stamped(try {
             Bokeh.apply(bytes, p) ?: bytes
         } catch (e: Throwable) {
             Log.e(tag, "bokeh", e)
             bytes
-        }
+        })
     }
 
     fun toggleRecord() = handler.post { if (recording) stopRecording(true) else startRecording() }
 
-    private fun wmText(): String? =
-        if (!watermark) null
-        else (watermarkName.ifBlank { "JordiCam" }) + "  •  ${Build.MODEL}  •  " + SimpleDateFormat("d MMM yyyy  HH:mm", Locale.getDefault()).format(Date())
+    /** Watermark lama di Denoise/Bokeh/Hdr dimatikan; watermark + filter sekarang digambar PostFx di satu tempat. */
+    private fun wmText(): String? = null
+
+    private fun wmLabel(): String =
+        if (wmCustom && watermarkName.isNotBlank()) watermarkName
+        else Build.MODEL + "  •  " + SimpleDateFormat("d MMM yyyy  HH:mm", Locale.getDefault()).format(Date())
+
+    /** Terapkan filter iPhone + watermark ke JPEG (kalau diaktifkan). */
+    private fun stamped(bytes: ByteArray): ByteArray {
+        val wm = if (watermark) WmConfig(wmStyle, wmLabel(), wmHeight, wmWidth, wmRound) else null
+        if (filter == FilterFx.NONE && wm == null) return bytes
+        return PostFx.apply(bytes, filter, wm, wmLabel()) ?: bytes
+    }
 
     /** HDR 3 foto: jepret gelap-normal-terang berurutan, lalu digabung. */
     private fun doHdr(dev: CameraDevice, s: CameraCaptureSession, ir: ImageReader) {
@@ -582,7 +616,7 @@ class CameraEngine(private val context: Context) {
 
     private fun finishHdr(frames: List<ByteArray>) {
         val out = try { Hdr.merge(frames, wmText()) } catch (t: Throwable) { Log.e(tag, "hdr merge", t); null }
-        saveBytes(out ?: frames.getOrElse(1) { frames[0] }, "image/jpeg", stamp() + "_HDR.jpg")
+        saveBytes(stamped(out ?: frames.getOrElse(1) { frames[0] }), "image/jpeg", stamp() + "_HDR.jpg")
     }
 
     private fun nowUs() = SystemClock.elapsedRealtimeNanos() / 1000
@@ -964,7 +998,11 @@ class CameraEngine(private val context: Context) {
         val dev = device ?: return
         val st = texture ?: return
         val c = chars ?: return
-        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+        // ultra-wide lewat kamera logis: ukuran stream harus dari kamera FISIK-nya (ukuran logis bisa tidak cocok -> gambar di-scale/kurang bersih)
+        val physMap = if (usePhysical) try {
+            manager.getCameraCharacteristics(ultraId!!).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        } catch (_: Exception) { null } else null
+        val map = physMap ?: c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
         closeSession()
         val myGen = gen
 
@@ -981,7 +1019,11 @@ class CameraEngine(private val context: Context) {
         } else {
             val ratio = if (aspect169) 16f / 9f else 4f / 3f
             imageFmt = if (heic && heicOk) ImageFormat.HEIC else ImageFormat.JPEG
-            val stills = map.getOutputSizes(imageFmt)
+            val allStills = map.getOutputSizes(imageFmt)
+            // ultra-wide: sensornya kecil, jadi batasi ke <= 16 MP (mode binning) supaya tidak berbintik
+            val stills = if (ultraActive && !front)
+                allStills.filter { it.width.toLong() * it.height <= 16_000_000L }.ifEmpty { allStills.toList() }.toTypedArray()
+            else allStills
             val pick = stills.filter { abs(it.width.toFloat() / it.height - ratio) < 0.02f }
                 .maxByOrNull { it.width.toLong() * it.height }
                 ?: stills.maxByOrNull { it.width.toLong() * it.height }!!
@@ -1139,9 +1181,15 @@ class CameraEngine(private val context: Context) {
                 b.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
             }
             val em = c?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
-            if (CaptureRequest.EDGE_MODE_FAST in em) {
+            val wide = ultraActive && !front
+            if (wide && CaptureRequest.EDGE_MODE_OFF in em) {
+                // ultra-wide: penajaman memperkuat bintik, matikan
+                b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+            } else if (CaptureRequest.EDGE_MODE_FAST in em) {
                 b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
             }
+            // ultra-wide: izinkan exposure lebih lama (fps minimum rendah) supaya ISO tidak setinggi itu
+            if (wide && !proActive) previewRange()?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         }
 
         // Pro manual: ISO, shutter, fokus, white balance dikunci manual
