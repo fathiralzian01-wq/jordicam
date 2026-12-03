@@ -1449,7 +1449,7 @@ class CameraEngine(private val context: Context) {
         cineIo.execute {
             synchronized(this) { cineJobs++; cineBusy = true }
             toast("Memproses bokeh sinematik…")
-            val deadline = SystemClock.elapsedRealtime() + 5 * 60_000L   // batas waktu 5 menit
+            val deadline = SystemClock.elapsedRealtime() + 15 * 60_000L   // batas waktu 15 menit
             val out = try {
                 CineBokeh.process(f, p, isCancelled = { SystemClock.elapsedRealtime() > deadline })
             } catch (t: Throwable) {
