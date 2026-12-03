@@ -237,6 +237,8 @@ class CameraEngine(private val context: Context) {
     private var focusToken = 0
     /** true = fokus (dan exposure) sedang dikunci oleh pengguna (tekan lama) atau oleh mode Sinematik. */
     var focusLocked by mutableStateOf(false)
+    /** true = area fokus sedang mengikuti objek yang diketuk (digerakkan lewat trackFocus). */
+    var trackOn by mutableStateOf(false)
     @Volatile private var aeLockOn = false
     @Volatile private var aeHold = true
 
@@ -245,6 +247,7 @@ class CameraEngine(private val context: Context) {
         focusToken++
         focusRegion = null
         focusLocked = false
+        trackOn = false
         aeLockOn = false
         aeHold = true
     }
@@ -497,7 +500,7 @@ class CameraEngine(private val context: Context) {
     /**
      * Fokus + exposure di titik yang disentuh. (u, v) = posisi 0..1 pada gambar yang terlihat (tegak).
      */
-    fun focusAt(u: Float, v: Float, lock: Boolean = false) {
+    fun focusAt(u: Float, v: Float, lock: Boolean = false, track: Boolean = false) {
         handler.post {
             val c = chars ?: return@post
             val dev = device ?: return@post
@@ -528,9 +531,11 @@ class CameraEngine(private val context: Context) {
             focusRegion = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX - 1)
             val token = ++focusToken
             val video = mode == CamMode.VIDEO
-            // Sinematik: tap langsung mengunci fokus; mode lain: kunci hanya lewat tekan lama
-            val keep = lock || (video && vkind == VideoKind.CINEMATIC)
-            focusLocked = keep
+            val cine = video && vkind == VideoKind.CINEMATIC
+            // lock = kunci AF + AE (tekan lama). follow = area fokus terus mengikuti objek (ketuk; Sinematik selalu)
+            val follow = !lock && (track || cine)
+            focusLocked = lock
+            trackOn = follow
             aeLockOn = false
             aeHold = true
             try {
@@ -542,7 +547,7 @@ class CameraEngine(private val context: Context) {
                 startRepeating()
                 // setelah fokus terkunci sebentar, kembali ke auto fokus kontinu
                 handler.postDelayed({
-                    if (focusToken == token && !keep) {
+                    if (focusToken == token && !lock) {
                         try {
                             val cb = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                             cb.addTarget(ps)
@@ -554,21 +559,73 @@ class CameraEngine(private val context: Context) {
                 }, 2000)
                 // area fokus dilepas otomatis setelah 6 detik
                 handler.postDelayed({
-                    if (focusToken == token && !keep) { focusRegion = null; requestRepeat() }
+                    if (focusToken == token && !lock && !follow) { focusRegion = null; requestRepeat() }
                 }, 6000)
-                if (keep) {
-                    // kunci manual: exposure dikunci setelah AE sempat menyesuaikan ke titik itu;
-                    // Sinematik: area exposure dilepas supaya terang-gelap tetap mengikuti adegan, fokus tetap terkunci
+                if (lock) {
+                    // kunci manual: exposure dikunci setelah AE sempat menyesuaikan ke titik itu
                     handler.postDelayed({
-                        if (focusToken == token) {
-                            if (lock) aeLockOn = true else aeHold = false
-                            requestRepeat()
-                        }
-                    }, if (lock) 800L else 2000L)
+                        if (focusToken == token) { aeLockOn = true; requestRepeat() }
+                    }, 800L)
+                } else if (cine) {
+                    // Sinematik: area exposure dilepas supaya terang-gelap tetap mengikuti seluruh adegan
+                    handler.postDelayed({
+                        if (focusToken == token) { aeHold = false; requestRepeat() }
+                    }, 2000L)
                 }
             } catch (e: Exception) {
                 Log.e(tag, "focusAt", e)
             }
+        }
+    }
+
+    /** Gerakkan area fokus mengikuti objek. Koordinat gambar tegak 0..1 (kiri-atas ke kanan-bawah). */
+    fun trackFocus(u0: Float, v0: Float, u1: Float, v1: Float) {
+        handler.post {
+            if (!trackOn) return@post
+            val c = chars ?: return@post
+            val arr = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+            fun toSensor(u: Float, v: Float): Pair<Float, Float> = when (sensorOrientation) {
+                90 -> v to (1f - u)
+                270 -> (1f - v) to u
+                180 -> (1f - u) to (1f - v)
+                else -> u to v
+            }
+            val a = toSensor(u0, v0)
+            val b = toSensor(u1, v1)
+            val xn0 = minOf(a.first, b.first)
+            val xn1 = maxOf(a.first, b.first)
+            val yn0 = minOf(a.second, b.second)
+            val yn1 = maxOf(a.second, b.second)
+            val cw = arr.width() / camZoom()
+            val ch = arr.height() / camZoom()
+            val left = arr.left + (arr.width() - cw) / 2f
+            val top = arr.top + (arr.height() - ch) / 2f
+            val r = Rect(
+                (left + xn0 * cw).toInt().coerceAtLeast(arr.left),
+                (top + yn0 * ch).toInt().coerceAtLeast(arr.top),
+                (left + xn1 * cw).toInt().coerceAtMost(arr.right - 1),
+                (top + yn1 * ch).toInt().coerceAtMost(arr.bottom - 1)
+            )
+            if (r.width() < 16 || r.height() < 16) return@post
+            focusRegion = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+            requestRepeat()
+        }
+    }
+
+    /** Berhenti mengikuti objek (objek hilang dari layar); area terakhir dilepas setelah 3 detik. */
+    fun stopTracking() {
+        handler.post {
+            if (!trackOn) return@post
+            trackOn = false
+            if (focusLocked) return@post
+            val token = focusToken
+            handler.postDelayed({
+                if (focusToken == token && !focusLocked && !trackOn) {
+                    focusRegion = null
+                    aeHold = true
+                    requestRepeat()
+                }
+            }, 3000)
         }
     }
 
