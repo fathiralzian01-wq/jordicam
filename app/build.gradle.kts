@@ -12,8 +12,21 @@ android {
         applicationId = "com.jordi.jordicam2"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
+        // naik otomatis di setiap build GitHub supaya APK baru dianggap update (bukan versi yang sama / lebih lama)
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionName = "1.0"
+    }
+
+    // Kunci tanda tangan TETAP: tanpa ini setiap build di GitHub memakai kunci acak baru,
+    // sehingga Android menolak APK baru ("bentrok dengan paket yang sudah ada").
+    // Berkas app/debug.keystore harus ikut di-commit ke repo.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
     buildTypes {
         release { isMinifyEnabled = false }
