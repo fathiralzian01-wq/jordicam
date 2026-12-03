@@ -325,6 +325,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
     var countdown by remember { mutableStateOf(0) }
     val zoomJob = remember { arrayOfNulls<Job>(1) }
     val focusJob = remember { arrayOfNulls<Job>(1) }
+    val lastTapMs = remember { longArrayOf(0L) }
     var focusPos by remember { mutableStateOf<Offset?>(null) }
     val focusScale = remember { Animatable(1.5f) }
     var previewMask by remember { mutableStateOf<Bitmap?>(null) }
@@ -502,32 +503,50 @@ private fun CameraScreenContent(engine: CameraEngine) {
                         }
                     }
                     .pointerInput(Unit) {
+                        // posisi sentuhan -> posisi pada gambar (membalik crop/skala preview)
+                        fun touchFocus(pos: Offset, lock: Boolean) {
+                            val vw = size.width.toFloat()
+                            val vh = size.height.toFloat()
+                            val contentAspect = engine.previewH.toFloat() / engine.previewW.toFloat()
+                            val viewAspect = vw / vh
+                            var sx = 1f
+                            var sy = 1f
+                            if (viewAspect > contentAspect) sy = viewAspect / contentAspect else sx = contentAspect / viewAspect
+                            val u = (((pos.x - vw / 2f) / sx + vw / 2f) / vw).coerceIn(0f, 1f)
+                            val v = (((pos.y - vh / 2f) / sy + vh / 2f) / vh).coerceIn(0f, 1f)
+                            if (engine.depth) engine.setSubject(u, v)
+                            if (engine.canFocus) engine.focusAt(u, v, lock)
+                            focusPos = pos
+                            focusJob[0]?.cancel()
+                            focusJob[0] = scope.launch {
+                                focusScale.snapTo(1.5f)
+                                focusScale.animateTo(1f, tween(220))
+                                if (!lock) {
+                                    delay(1000)
+                                    focusPos = null
+                                }
+                            }
+                        }
                         detectTapGestures(
-                            onLongPress = { engine.debugOn = !engine.debugOn },
+                            // tekan lama = kunci fokus + exposure; tekan lama lagi = lepas kunci
+                            onLongPress = { pos ->
+                                if (engine.focusLocked) {
+                                    engine.unlockFocus()
+                                    focusJob[0]?.cancel()
+                                    focusPos = null
+                                } else if (engine.canFocus || engine.depth) {
+                                    touchFocus(pos, true)
+                                }
+                            },
                             onTap = { pos ->
+                                // ketuk dua kali cepat = tampilkan/sembunyikan info debug
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - lastTapMs[0] < 300L) engine.debugOn = !engine.debugOn
+                                lastTapMs[0] = now
                                 if (showPanel || showQuality || showEv || showDial || showPro || showFilter) {
                                     closeOverlays()
                                 } else if (engine.canFocus || engine.depth) {
-                                    // posisi sentuhan -> posisi pada gambar (membalik crop/skala preview)
-                                    val vw = size.width.toFloat()
-                                    val vh = size.height.toFloat()
-                                    val contentAspect = engine.previewH.toFloat() / engine.previewW.toFloat()
-                                    val viewAspect = vw / vh
-                                    var sx = 1f
-                                    var sy = 1f
-                                    if (viewAspect > contentAspect) sy = viewAspect / contentAspect else sx = contentAspect / viewAspect
-                                    val u = (((pos.x - vw / 2f) / sx + vw / 2f) / vw).coerceIn(0f, 1f)
-                                    val v = (((pos.y - vh / 2f) / sy + vh / 2f) / vh).coerceIn(0f, 1f)
-                                    if (engine.depth) engine.setSubject(u, v)
-                                    if (engine.canFocus) engine.focusAt(u, v)
-                                    focusPos = pos
-                                    focusJob[0]?.cancel()
-                                    focusJob[0] = scope.launch {
-                                        focusScale.snapTo(1.5f)
-                                        focusScale.animateTo(1f, tween(220))
-                                        delay(1000)
-                                        focusPos = null
-                                    }
+                                    touchFocus(pos, false)
                                 }
                             }
                         )
@@ -641,6 +660,16 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 "ƒ " + String.format(Locale.US, "%.1f", 16f - 14.6f * engine.depthBlur),
                 color = Color.White, fontSize = 13.sp, fontStyle = FontStyle.Italic, fontFamily = FontFamily.Serif,
                 modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(top = 18.dp, start = 24.dp)
+            )
+        }
+
+        if (engine.focusLocked) {
+            Text(
+                "AE/AF TERKUNCI",
+                color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding()
+                    .padding(top = 100.dp).background(Yellow, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
             )
         }
 
