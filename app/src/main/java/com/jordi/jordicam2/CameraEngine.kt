@@ -833,10 +833,12 @@ class CameraEngine(private val context: Context) {
                 synchronized(jobs) { jobs.add(job) }
                 s.capture(b.build(), null, handler)
                 handler.postDelayed({ finishLive(rec, job, shutterUs) }, LIVE_POST_MS + 250)
-                // flash: satu kali nyala. Senter sudah menyala 450 ms sebelum jepret (foto utama terang),
-                // mati 700 ms sesudahnya, jadi kilatnya ikut terekam di dalam klip Live (1,5 detik sesudah jepret)
+                // flash dua kali: senter sudah menyala 450 ms sebelum jepret (foto utama terang), mati 400 ms sesudahnya;
+                // jeda 0,5 detik, lalu kedipan kedua yang cepat (200 ms). Semuanya masih di dalam klip Live (1,5 detik sesudah jepret)
                 if (torch) {
-                    handler.postDelayed({ if (torchOn) { torchOn = false; startRepeating() } }, 700)
+                    handler.postDelayed({ if (torchOn) { torchOn = false; startRepeating() } }, 400)    // kedipan 1 mati
+                    handler.postDelayed({ torchOn = true; startRepeating() }, 900)                      // jeda 500 ms, kedipan 2 nyala
+                    handler.postDelayed({ torchOn = false; startRepeating() }, 1100)                    // kedipan 2 mati (cepat)
                 }
             } else {
                 s.capture(b.build(), null, handler)
