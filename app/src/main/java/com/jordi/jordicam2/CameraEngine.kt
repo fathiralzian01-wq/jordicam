@@ -120,6 +120,8 @@ class CameraEngine(private val context: Context) {
     var recording by mutableStateOf(false)
     /** true selama video Sinematik sedang diberi bokeh (setelah rekaman berhenti). */
     var cineBusy by mutableStateOf(false)
+    /** Persen proses bokeh video (0..100), -1 kalau tidak ada yang diproses. */
+    var cineProgress by mutableStateOf(-1)
     var recStartMs by mutableStateOf(0L)
     var thumb by mutableStateOf<Bitmap?>(null)
     var previewW by mutableStateOf(4)
@@ -1448,10 +1450,21 @@ class CameraEngine(private val context: Context) {
         val orig = saveVideo(f, keep = true)
         cineIo.execute {
             synchronized(this) { cineJobs++; cineBusy = true }
-            toast("Memproses bokeh sinematik…")
+            toast("Memproses bokeh sinematik… jangan tutup aplikasi")
+            cineProgress = 0
+            // jaga CPU tetap hidup selama proses (perlu izin WAKE_LOCK di AndroidManifest; kalau tidak ada, dilewati)
+            val wl = try {
+                (context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager)
+                    .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "jordicam:cine")
+                    .apply { acquire(20 * 60_000L) }
+            } catch (t: Throwable) { null }
             val deadline = SystemClock.elapsedRealtime() + 15 * 60_000L   // batas waktu 15 menit
             val out = try {
-                CineBokeh.process(f, p, isCancelled = { SystemClock.elapsedRealtime() > deadline })
+                CineBokeh.process(
+                    f, p,
+                    isCancelled = { SystemClock.elapsedRealtime() > deadline },
+                    onProgress = { fr -> cineProgress = (fr * 100f).toInt().coerceIn(0, 100) }
+                )
             } catch (t: Throwable) {
                 Log.e(tag, "cinebokeh", t); null
             }
@@ -1466,7 +1479,8 @@ class CameraEngine(private val context: Context) {
                 toast("Bokeh video gagal: " + CineBokeh.lastError)
             }
             f.delete()
-            synchronized(this) { cineJobs--; cineBusy = cineJobs > 0 }
+            try { wl?.release() } catch (_: Throwable) {}
+            synchronized(this) { cineJobs--; cineBusy = cineJobs > 0; if (cineJobs <= 0) cineProgress = -1 }
         }
     }
 
