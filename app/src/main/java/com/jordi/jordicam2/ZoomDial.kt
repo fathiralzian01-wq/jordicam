@@ -15,10 +15,10 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
@@ -48,6 +48,8 @@ fun ZoomDial(
     zoomMin: Float,
     zoomMax: Float,
     onZoom: (Float) -> Unit,
+    /** Tambahan tinggi ke bawah: piringan diperpanjang sampai tepi bawah layar (posisi atas dial tidak berubah). */
+    fillBelow: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     val curZoom by rememberUpdatedState(zoom)
@@ -74,7 +76,7 @@ fun ZoomDial(
     Canvas(
         modifier
             .fillMaxWidth()
-            .height(170.dp)
+            .height(170.dp + fillBelow)
             .clipToBounds()
             .pointerInput(zoomMin, zoomMax) {
                 var raw = 0f
@@ -101,9 +103,8 @@ fun ZoomDial(
         val lCur = ln(zoom.coerceAtLeast(0.01f))
         val tickTop = top + 6.dp.toPx()
 
-        // piringan gelap
-        drawCircle(Color(0xE61C1C1E), radius = r, center = pivot)
-        drawCircle(Color.White.copy(alpha = 0.14f), radius = r, center = pivot, style = Stroke(1.dp.toPx()))
+        // piringan hitam transparan (hitam, opasitas 55%)
+        drawCircle(Color(0x8C000000), radius = r, center = pivot)
 
         // garis kecil (setiap ~4,5% zoom)
         val step = 0.045f
