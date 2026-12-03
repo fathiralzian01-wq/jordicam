@@ -71,7 +71,7 @@ object CineBokeh {
     /** Lebar gambar yang dikirim ke ML Kit. */
     internal const val SEG_W = 256
     /** Segmentasi dijalankan tiap N frame. */
-    internal const val SEG_EVERY = 2
+    internal const val SEG_EVERY = 4
     /** Kehalusan topeng antar-segmentasi (0..1, kecil = lebih halus tapi sedikit tertinggal). */
     internal const val MASK_EMA = 0.5f
     internal const val TIMEOUT_US = 10_000L
