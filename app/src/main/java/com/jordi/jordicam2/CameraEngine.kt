@@ -1456,7 +1456,7 @@ class CameraEngine(private val context: Context) {
                 Log.e(tag, "cinebokeh", t); null
             }
             if (out != null) {
-                toast("Bokeh sinematik selesai")
+                toast("Bokeh sinematik selesai (" + CineBokeh.lastInfo + ")")
                 val uri = saveVideo(out)
                 if (uri != null && orig != null) {
                     try { context.contentResolver.delete(orig, null, null) } catch (t: Throwable) { Log.e(tag, "hapus asli", t) }
