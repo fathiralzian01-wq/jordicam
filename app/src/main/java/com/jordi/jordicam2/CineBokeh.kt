@@ -22,6 +22,9 @@ import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.SegmentationMask
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenter
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -58,6 +61,9 @@ object CineBokeh {
     /** Alasan kegagalan terakhir (ditampilkan di toast oleh CameraEngine). */
     @Volatile var lastError: String = ""
 
+    /** Info singkat hasil proses (berapa frame yang berhasil dideteksi AI). */
+    @Volatile var lastInfo: String = ""
+
     /** Sisi panjang maksimal video hasil. 1920 = 1080p. Naikkan (mis. 2560) kalau HP kuat, tapi proses makin lama. */
     internal const val MAX_LONG_SIDE = 1280
     /** Lebar gambar kecil untuk blur + topeng. Makin besar makin halus tepinya, tapi makin lambat. */
@@ -85,6 +91,7 @@ object CineBokeh {
         onProgress: (Float) -> Unit = {}
     ): File? {
         lastError = ""
+        lastInfo = ""
         if (Build.VERSION.SDK_INT < 23) {
             lastError = "Android < 6"
             return null
@@ -146,6 +153,10 @@ object CineBokeh {
         private var mapped = false
 
         private var seg: Segmenter? = null
+        private var subj: SubjectSegmenter? = null
+        private var subjFails = 0
+        private var aiHits = 0
+        private var aiTotal = 0
         private var gl: GlOut? = null
 
         fun run(): Boolean {
@@ -216,6 +227,12 @@ object CineBokeh {
                         SelfieSegmenterOptions.Builder()
                             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
                             .build()
+                    )
+                } catch (_: Throwable) { null }
+
+                subj = try {
+                    SubjectSegmentation.getClient(
+                        SubjectSegmenterOptions.Builder().enableForegroundConfidenceMask().build()
                     )
                 } catch (_: Throwable) { null }
 
@@ -316,6 +333,7 @@ object CineBokeh {
                 mux.stop()
                 muxStarted = false
                 onProgress(1f)
+                lastInfo = "AI " + aiHits + "/" + aiTotal
                 return true
             } finally {
                 try { decoder?.stop() } catch (_: Throwable) {}
@@ -326,6 +344,7 @@ object CineBokeh {
                 try { if (muxStarted) muxer?.stop() } catch (_: Throwable) {}
                 try { muxer?.release() } catch (_: Throwable) {}
                 try { seg?.close() } catch (_: Throwable) {}
+                try { subj?.close() } catch (_: Throwable) {}
                 try { ex.release() } catch (_: Throwable) {}
                 try { exA.release() } catch (_: Throwable) {}
             }
@@ -350,7 +369,7 @@ object CineBokeh {
         private fun buildEllipse() {
             val cx = p.u * bw
             val cy = p.v * bh
-            val rx = bw * (0.15f + 0.35f * p.area) * 1.5f
+            val rx = bw * (0.10f + 0.25f * p.area) * 1.5f
             val ry = rx * 1.25f
             for (y in 0 until bh) {
                 val dy = (y - cy) / ry
@@ -456,6 +475,8 @@ object CineBokeh {
             sample(sharp, W, H, segPx, SEG_W, segH)
             val bmp = Bitmap.createBitmap(segPx, SEG_W, segH, Bitmap.Config.ARGB_8888)
             val raw = try { segment(bmp) } finally { bmp.recycle() }
+            aiTotal++
+            if (raw != null) aiHits++
             val target = raw ?: ellipse
             if (!haveMask) {
                 System.arraycopy(target, 0, maskEma, 0, maskEma.size)
@@ -468,7 +489,40 @@ object CineBokeh {
         }
 
         /** Hasil ML Kit dalam ukuran bw x bh, atau null kalau tidak ada orang yang jelas. */
-        private fun segment(bmp: Bitmap): FloatArray? {
+        private fun segment(bmp: Bitmap): FloatArray? = segmentSubject(bmp) ?: segmentSelfie(bmp)
+
+        /** AI 1: Subject Segmentation (objek apa pun, sama seperti foto). */
+        private fun segmentSubject(bmp: Bitmap): FloatArray? {
+            val s = subj ?: return null
+            return try {
+                val ref = AtomicReference<FloatBuffer?>(null)
+                val latch = CountDownLatch(1)
+                s.process(InputImage.fromBitmap(bmp, 0))
+                    .addOnSuccessListener { r -> ref.set(r.foregroundConfidenceMask); latch.countDown() }
+                    .addOnFailureListener { latch.countDown() }
+                val done = latch.await(5, TimeUnit.SECONDS)
+                val buf = ref.get()
+                if (!done || buf == null) {
+                    subjFails++
+                    if (subjFails >= 3) subj = null     // model tidak tersedia -> berhenti mencoba
+                    return null
+                }
+                buf.rewind()
+                val n = SEG_W * segH
+                if (buf.remaining() != n) return null
+                val raw = FloatArray(n)
+                buf.get(raw)
+                var cover = 0
+                for (c in raw) if (c > 0.5f) cover++
+                if (cover < n * 0.02f || cover > n * 0.97f) return null
+                resize(raw, SEG_W, segH, bw, bh)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        /** AI 2 (cadangan): Selfie Segmentation, khusus orang. */
+        private fun segmentSelfie(bmp: Bitmap): FloatArray? {
             val s = seg ?: return null
             return try {
                 val ref = AtomicReference<SegmentationMask?>(null)
