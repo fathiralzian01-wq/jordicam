@@ -848,7 +848,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
                     if (!showDial) ZoomBar(engine, onPreset = { zoomTo(it) }, onLongPress = { showDial = true })
                 }
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(34.dp))   // jarak zoom ke tombol rana (dinaikkan sedikit dari 22dp)
 
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 32.dp),
