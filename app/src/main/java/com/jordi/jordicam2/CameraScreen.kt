@@ -326,6 +326,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
     val zoomJob = remember { arrayOfNulls<Job>(1) }
     val focusJob = remember { arrayOfNulls<Job>(1) }
     val lastTapMs = remember { longArrayOf(0L) }
+    val trackTarget = remember { mutableStateOf<Offset?>(null) }
     var focusPos by remember { mutableStateOf<Offset?>(null) }
     val focusScale = remember { Animatable(1.5f) }
     var previewMask by remember { mutableStateOf<Bitmap?>(null) }
@@ -438,6 +439,65 @@ private fun CameraScreenContent(engine: CameraEngine) {
         }
     }
 
+    // fokus mengikuti objek: cari objek di titik yang diketuk, lalu gerakkan area fokus mengikuti seluruh bentuknya
+    LaunchedEffect(engine.trackOn) {
+        if (!engine.trackOn) return@LaunchedEffect
+        val tracker = FocusTracker()
+        var lost = 0
+        var sent: TrackBox? = null
+        try {
+            while (engine.trackOn) {
+                val tv = textureHolder[0]
+                val t = trackTarget.value
+                if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0 && t != null) {
+                    val bw = 192
+                    val bh = (bw * tv.height / tv.width.toFloat()).roundToInt().coerceAtLeast(1)
+                    val frame = tv.getBitmap(bw, bh)
+                    if (frame != null) {
+                        val box = try { tracker.find(frame, t.x, t.y) } catch (_: Exception) { null }
+                        frame.recycle()
+                        if (box != null) {
+                            lost = 0
+                            trackTarget.value = Offset(box.cx, box.cy)
+                            focusPos = Offset(box.cx * tv.width, box.cy * tv.height)   // kotak fokus ikut objek
+                            val prev = sent
+                            val moved = prev == null ||
+                                abs(box.left - prev.left) > 0.03f || abs(box.top - prev.top) > 0.03f ||
+                                abs(box.right - prev.right) > 0.03f || abs(box.bottom - prev.bottom) > 0.03f
+                            if (moved) {
+                                sent = box
+                                // koordinat layar -> koordinat gambar (membalik crop preview)
+                                val contentAspect = engine.previewH.toFloat() / engine.previewW.toFloat()
+                                val viewAspect = tv.width.toFloat() / tv.height
+                                var sx = 1f
+                                var sy = 1f
+                                if (viewAspect > contentAspect) sy = viewAspect / contentAspect else sx = contentAspect / viewAspect
+                                // sedikit diperbesar + ukuran minimum supaya seluruh objek masuk area fokus
+                                var bl = box.left; var bt = box.top; var br = box.right; var bb = box.bottom
+                                val ex = (br - bl) * 0.08f
+                                val ey = (bb - bt) * 0.08f
+                                bl -= ex; br += ex; bt -= ey; bb += ey
+                                if (br - bl < 0.14f) { val c = (bl + br) / 2f; bl = c - 0.07f; br = c + 0.07f }
+                                if (bb - bt < 0.14f) { val c = (bt + bb) / 2f; bt = c - 0.07f; bb = c + 0.07f }
+                                engine.trackFocus(
+                                    ((bl - 0.5f) / sx + 0.5f).coerceIn(0f, 1f), ((bt - 0.5f) / sy + 0.5f).coerceIn(0f, 1f),
+                                    ((br - 0.5f) / sx + 0.5f).coerceIn(0f, 1f), ((bb - 0.5f) / sy + 0.5f).coerceIn(0f, 1f)
+                                )
+                            }
+                        } else if (++lost > 8) {
+                            engine.stopTracking()
+                            break
+                        }
+                    }
+                }
+                delay(250)
+            }
+        } finally {
+            tracker.close()
+            if (!engine.focusLocked && !engine.trackOn) focusPos = null
+        }
+    }
+
     // tombol preset: animasi lambat di awal dan akhir, durasi mengikuti jarak zoom
     fun zoomTo(target: Float) {
         zoomJob[0]?.cancel()
@@ -515,7 +575,8 @@ private fun CameraScreenContent(engine: CameraEngine) {
                             val u = (((pos.x - vw / 2f) / sx + vw / 2f) / vw).coerceIn(0f, 1f)
                             val v = (((pos.y - vh / 2f) / sy + vh / 2f) / vh).coerceIn(0f, 1f)
                             if (engine.depth) engine.setSubject(u, v)
-                            if (engine.canFocus) engine.focusAt(u, v, lock)
+                            if (engine.canFocus) engine.focusAt(u, v, lock, !lock)
+                            trackTarget.value = if (lock) null else Offset(pos.x / vw, pos.y / vh)
                             focusPos = pos
                             focusJob[0]?.cancel()
                             focusJob[0] = scope.launch {
@@ -523,7 +584,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
                                 focusScale.animateTo(1f, tween(220))
                                 if (!lock) {
                                     delay(1000)
-                                    focusPos = null
+                                    if (!engine.trackOn) focusPos = null
                                 }
                             }
                         }
@@ -567,7 +628,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 )
             }
 
-            if (showDial || (video && engine.recording)) {
+            if (showDial) {
                 // saat merekam, rentang zoom dibatasi seperti di changeZoom (kamera tidak boleh ditukar)
                 val dialLo = if (engine.recording && engine.zoom >= 0.995f) maxOf(engine.zoomMin, 1f) else engine.zoomMin
                 val dialHi = if (engine.recording && engine.zoom < 0.995f) minOf(engine.zoomMax, 0.995f) else engine.zoomMax
@@ -734,7 +795,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
 
                 // ---------- Zoom: tepat di atas tombol rana, pil aktif selalu di tengah ----------
                 Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
-                    if (!showDial && !(video && engine.recording)) ZoomBar(engine, onPreset = { zoomTo(it) }, onLongPress = { showDial = true })
+                    if (!showDial) ZoomBar(engine, onPreset = { zoomTo(it) }, onLongPress = { showDial = true })
                 }
                 Spacer(Modifier.height(22.dp))
 
@@ -968,7 +1029,8 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress
         Box(
             Modifier.alpha(if (ok) 1f else 0.4f)
                 .bounceClick(onLongClick = { onLongPress() }, onClick = {
-                    if (ok) onPreset(p)
+                    if (active) onLongPress()
+                    else if (ok) onPreset(p)
                     else Toast.makeText(ctx, "Ponsel ini tidak mengizinkan aplikasi membuka kamera ultra-wide (0,5×)", Toast.LENGTH_SHORT).show()
                 })
                 .size(size).clip(CircleShape).background(bg),
