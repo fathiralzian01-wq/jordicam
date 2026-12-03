@@ -504,7 +504,7 @@ class CameraEngine(private val context: Context) {
                 startRepeating()
                 // setelah fokus terkunci sebentar, kembali ke auto fokus kontinu
                 handler.postDelayed({
-                    if (focusToken == token) {
+                    if (focusToken == token && !(video && vkind == VideoKind.CINEMATIC)) {
                         try {
                             val cb = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                             cb.addTarget(ps)
@@ -516,7 +516,7 @@ class CameraEngine(private val context: Context) {
                 }, 2000)
                 // area fokus dilepas otomatis setelah 6 detik
                 handler.postDelayed({
-                    if (focusToken == token) { focusRegion = null; requestRepeat() }
+                    if (focusToken == token && !(video && vkind == VideoKind.CINEMATIC)) { focusRegion = null; requestRepeat() }
                 }, 6000)
             } catch (e: Exception) {
                 Log.e(tag, "focusAt", e)
@@ -1223,10 +1223,12 @@ class CameraEngine(private val context: Context) {
         }
 
         // Stabilisasi: video pakai EIS kalau ada, selain itu OIS; foto pakai OIS
-        if (stab || (video && vkind == VideoKind.CINEMATIC)) {
+        // Sinematik: STABIL mati = OIS saja (frame tidak dipotong); STABIL nyala = EIS (lebih stabil tapi frame terpotong/zoom)
+        val cine = video && vkind == VideoKind.CINEMATIC
+        if (stab || cine) {
             val vs = c?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
             val os = c?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
-            if (video && CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON in vs) {
+            if (video && stab && CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON in vs) {
                 b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
             } else if (CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON in os) {
                 b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
