@@ -55,8 +55,11 @@ import kotlin.math.sqrt
 object CineBokeh {
     private const val TAG = "CineBokeh"
 
+    /** Alasan kegagalan terakhir (ditampilkan di toast oleh CameraEngine). */
+    @Volatile var lastError: String = ""
+
     /** Sisi panjang maksimal video hasil. 1920 = 1080p. Naikkan (mis. 2560) kalau HP kuat, tapi proses makin lama. */
-    internal const val MAX_LONG_SIDE = 1920
+    internal const val MAX_LONG_SIDE = 1280
     /** Lebar gambar kecil untuk blur + topeng. Makin besar makin halus tepinya, tapi makin lambat. */
     internal const val BLUR_W = 480
     /** Lebar gambar yang dikirim ke ML Kit. */
@@ -66,9 +69,6 @@ object CineBokeh {
     /** Kehalusan topeng antar-segmentasi (0..1, kecil = lebih halus tapi sedikit tertinggal). */
     internal const val MASK_EMA = 0.5f
     internal const val TIMEOUT_US = 10_000L
-
-    /** Alasan kegagalan terakhir (untuk ditampilkan ke pengguna / log). Kosong kalau berhasil. */
-    @Volatile var lastError: String = ""
 
     /**
      * @param src video hasil rekam (belum diberi bokeh)
@@ -85,7 +85,10 @@ object CineBokeh {
         onProgress: (Float) -> Unit = {}
     ): File? {
         lastError = ""
-        if (Build.VERSION.SDK_INT < 23) { lastError = "butuh Android 6+"; return null }
+        if (Build.VERSION.SDK_INT < 23) {
+            lastError = "Android < 6"
+            return null
+        }
         val out = File(src.parentFile, "cine_${System.currentTimeMillis()}.mp4")
         val ok = try {
             Pipeline(src, out, p, isCancelled, onProgress).run()
@@ -94,7 +97,10 @@ object CineBokeh {
             lastError = t.javaClass.simpleName + ": " + (t.message ?: "")
             false
         }
-        if (!ok) { out.delete(); if (lastError.isBlank()) lastError = "proses berhenti tanpa sebab jelas" }
+        if (!ok) {
+            out.delete()
+            if (lastError.isEmpty()) lastError = "dibatalkan (timeout) atau track video tidak ada"
+        }
         return if (ok) out else null
     }
 
@@ -131,8 +137,6 @@ object CineBokeh {
         private var cw = FloatArray(0)
         private var haveMask = false
         private var frameIdx = 0
-        private var framesDone = 0
-        private var imgNull = 0
 
         private var yArr = ByteArray(0)
         private var uArr = ByteArray(0)
@@ -161,7 +165,7 @@ object CineBokeh {
                     if (vT < 0 && m.startsWith("video/")) vT = i
                     else if (aT < 0 && m.startsWith("audio/")) aT = i
                 }
-                if (vT < 0) { lastError = "video tidak punya track gambar"; return false }
+                if (vT < 0) return false
                 val vf = ex.getTrackFormat(vT)
                 ex.selectTrack(vT)
 
@@ -203,9 +207,6 @@ object CineBokeh {
                 // ---- decoder (output ByteBuffer/Image YUV) ----
                 val dec = MediaCodec.createDecoderByType(mime)
                 decoder = dec
-                try {
-                    vf.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-                } catch (_: Throwable) {}
                 dec.configure(vf, null, null, 0)
                 dec.start()
 
@@ -259,7 +260,7 @@ object CineBokeh {
                 var decDone = false
                 var encDone = false
                 while (!encDone) {
-                    if (isCancelled()) { lastError = "dibatalkan / melewati batas waktu"; return false }
+                    if (isCancelled()) return false
 
                     if (!inputDone) {
                         val ii = dec.dequeueInputBuffer(TIMEOUT_US)
@@ -282,8 +283,8 @@ object CineBokeh {
                             if (info.size > 0) {
                                 val img = dec.getOutputImage(oi)
                                 if (img != null) {
-                                    try { renderFrame(img, info.presentationTimeUs); framesDone++ } finally { img.close() }
-                                } else imgNull++
+                                    try { renderFrame(img, info.presentationTimeUs) } finally { img.close() }
+                                }
                             }
                             dec.releaseOutputBuffer(oi, false)
                             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
@@ -296,10 +297,7 @@ object CineBokeh {
                     encDone = drain(decDone)
                 }
 
-                if (!muxStarted || framesDone == 0) {
-                    lastError = "tidak ada frame yang berhasil diproses (frame=$framesDone, gambarNull=$imgNull)"
-                    return false
-                }
+                if (!muxStarted) return false
 
                 // ---- audio: salin mentah, tanpa re-encode ----
                 if (aT >= 0 && aIdx >= 0) {
