@@ -145,6 +145,16 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
@@ -657,11 +667,31 @@ private fun CameraScreenContent(engine: CameraEngine) {
 
         // area hitam di belakang baris bawah (galeri / mode / flip) saat rasio 16:9
         AnimatedVisibility(
-            visible = fullVideo || (!video && engine.aspect169),
+            visible = (fullVideo && !engine.recording) || (!video && engine.aspect169),
             modifier = Modifier.align(Alignment.BottomCenter),
             enter = fadeIn(tween(250)), exit = fadeOut(tween(250))
         ) {
             Box(Modifier.fillMaxWidth().background(Color.Black).navigationBarsPadding().height(84.dp))
+        }
+
+        // ---------- Dial zoom setengah lingkaran: muncul saat merekam video ----------
+        AnimatedVisibility(
+            visible = video && engine.recording,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = fadeIn(tween(220)), exit = fadeOut(tween(160))
+        ) {
+            val navBottom = with(LocalDensity.current) { WindowInsets.navigationBars.getBottom(this).toDp() }
+            // saat merekam kamera tidak boleh ditukar (ultra-wide <-> utama), jadi rentang dibatasi seperti di changeZoom
+            val dialLo = if (engine.zoom >= 0.995f) maxOf(engine.zoomMin, 1f) else engine.zoomMin
+            val dialHi = if (engine.zoom < 0.995f) minOf(engine.zoomMax, 0.995f) else engine.zoomMax
+            CineZoomDial(
+                zoom = zoomTarget,
+                zoomMin = dialLo,
+                zoomMax = dialHi,
+                // pusat lingkaran = pusat tombol rana (14 + 52 + 36 + 78/2 dp dari bawah kontrol)
+                centerFromBottom = navBottom + 141.dp,
+                onZoom = { zoomJob[0]?.cancel(); zoomTarget = it }
+            )
         }
 
         // ---------- Kontrol bawah ----------
@@ -699,7 +729,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
 
                 // ---------- Zoom: tepat di atas tombol rana, pil aktif selalu di tengah ----------
                 Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
-                    if (!showDial) ZoomBar(engine, onPreset = { zoomTo(it) }, onLongPress = { showDial = true })
+                    if (!showDial && !(video && engine.recording)) ZoomBar(engine, onPreset = { zoomTo(it) }, onLongPress = { showDial = true })
                 }
                 Spacer(Modifier.height(22.dp))
 
@@ -1157,6 +1187,114 @@ private fun Shutter(engine: CameraEngine, onClick: () -> Unit) {
             Modifier.size(inner).clip(RoundedCornerShape(corner))
                 .background(if (video) RecRed else Color.White)
         )
+    }
+}
+
+/**
+ * Dial zoom setengah lingkaran (gaya kamera iOS) untuk saat merekam video.
+ * Lingkaran gelap transparan berpusat di tombol rana dan memanjang sampai tepi bawah layar.
+ * Skala logaritmik; geser horizontal memutar dial.
+ */
+@Composable
+private fun CineZoomDial(
+    zoom: Float,
+    zoomMin: Float,
+    zoomMax: Float,
+    centerFromBottom: Dp,
+    onZoom: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val radius = 176.dp
+    val degPerLn = 37f                                  // derajat per satuan ln(zoom)
+    val lo = zoomMin.coerceAtLeast(0.1f)
+    val hi = zoomMax.coerceAtLeast(lo)
+    val zoomNow by rememberUpdatedState(zoom)
+    val paint = remember {
+        android.graphics.Paint().apply { isAntiAlias = true; textAlign = android.graphics.Paint.Align.CENTER }
+    }
+    Canvas(
+        modifier
+            .fillMaxWidth()
+            .height(centerFromBottom + radius + 10.dp)
+            .pointerInput(Unit) {
+                val rim = (radius - 16.dp).toPx()
+                detectHorizontalDragGestures { change, dx ->
+                    change.consume()
+                    // geser ke kanan = angka kecil bergerak ke tengah = zoom turun
+                    val dDeg = (dx / rim) * (180f / PI.toFloat())
+                    onZoom(exp(ln(zoomNow) - dDeg / degPerLn).coerceIn(lo, hi))
+                }
+            }
+    ) {
+        val cx = size.width / 2f
+        val cy = size.height - centerFromBottom.toPx()
+        val r = radius.toPx()
+
+        // lingkaran gelap (hitam, opasitas 55%)
+        drawCircle(Color.Black.copy(alpha = 0.55f), radius = r, center = Offset(cx, cy))
+
+        val lnCur = ln(zoom.coerceIn(lo, hi))
+        val tickR = r - 16.dp.toPx()
+        val labelR = r - 44.dp.toPx()
+        val maxDeg = 64f
+
+        var i = (lo * 10f).roundToInt().coerceAtLeast(1)
+        val iMax = (hi * 10f).roundToInt()
+        while (i <= iMax) {
+            val z = i / 10f
+            val major = i % 10 == 0 || i == 5
+            val show = major || z < 4f || (z < 8f && i % 5 == 0)
+            if (show) {
+                val a = (ln(z) - lnCur) * degPerLn
+                if (abs(a) <= maxDeg) {
+                    val rad = a * (PI.toFloat() / 180f)
+                    val dx = sin(rad)
+                    val dy = -cos(rad)
+                    val alpha = 1f - 0.65f * (abs(a) / maxDeg)
+                    val len = if (major) 12.dp.toPx() else 6.dp.toPx()
+                    drawLine(
+                        Color.White.copy(alpha = alpha),
+                        Offset(cx + dx * tickR, cy + dy * tickR),
+                        Offset(cx + dx * (tickR - len), cy + dy * (tickR - len)),
+                        strokeWidth = (if (major) 1.8.dp else 1.dp).toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    if (major && abs(a) >= 5f) {
+                        paint.color = android.graphics.Color.argb((255 * alpha).toInt(), 255, 255, 255)
+                        paint.textSize = 13.sp.toPx()
+                        paint.isFakeBoldText = false
+                        val label = if (i == 5) ".5" else (i / 10).toString()
+                        drawIntoCanvas {
+                            it.nativeCanvas.drawText(
+                                label,
+                                cx + dx * labelR,
+                                cy + dy * labelR + paint.textSize * 0.35f,
+                                paint
+                            )
+                        }
+                    }
+                }
+            }
+            i++
+        }
+
+        // penanda kuning di tengah atas
+        val tri = Path().apply {
+            moveTo(cx - 4.5.dp.toPx(), cy - (r - 3.dp.toPx()))
+            lineTo(cx + 4.5.dp.toPx(), cy - (r - 3.dp.toPx()))
+            lineTo(cx, cy - (r - 11.dp.toPx()))
+            close()
+        }
+        drawPath(tri, Yellow)
+
+        // nilai zoom saat ini (kuning), tepat di bawah penanda
+        val rounded = zoom.roundToInt()
+        val text = if (abs(zoom - rounded) < 0.05f) rounded.toString() + "x"
+        else String.format(Locale.US, "%.1fx", zoom)
+        paint.color = Yellow.toArgb()
+        paint.textSize = 14.sp.toPx()
+        paint.isFakeBoldText = true
+        drawIntoCanvas { it.nativeCanvas.drawText(text, cx, cy - (r - 56.dp.toPx()), paint) }
     }
 }
 
