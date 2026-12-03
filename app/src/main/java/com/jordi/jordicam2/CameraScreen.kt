@@ -145,6 +145,15 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
@@ -654,10 +663,11 @@ private fun CameraScreenContent(engine: CameraEngine) {
             )
 
             if (engine.grid) GridOverlay()
+            if (engine.fibo > 0) FibonacciOverlay(engine.fibo)
             if (engine.level) LevelOverlay(Modifier.align(Alignment.Center))
 
             // kotak fokus
-            focusPos?.let { p ->
+            focusPos?.takeIf { !showDial }?.let { p ->
                 val half = with(LocalDensity.current) { 36.dp.toPx() }
                 Box(
                     Modifier.offset { IntOffset((p.x - half).roundToInt(), (p.y - half).roundToInt()) }
@@ -667,21 +677,6 @@ private fun CameraScreenContent(engine: CameraEngine) {
                 )
             }
 
-            if (showDial) {
-                // saat merekam, rentang zoom dibatasi seperti di changeZoom (kamera tidak boleh ditukar)
-                val dialLo = if (engine.recording && engine.zoom >= 0.995f) maxOf(engine.zoomMin, 1f) else engine.zoomMin
-                val dialHi = if (engine.recording && engine.zoom < 0.995f) minOf(engine.zoomMax, 0.995f) else engine.zoomMax
-                ZoomDial(
-                    zoom = zoomTarget,
-                    zoomMin = dialLo,
-                    zoomMax = dialHi,
-                    onZoom = { zoomJob[0]?.cancel(); zoomTarget = it },
-                    // rasio 16:9: piringan diperpanjang sampai tepi bawah layar
-                    fillBelow = if (fullVideo) 248.dp + dockLift else 0.dp,
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                        .padding(bottom = if (fullVideo) 0.dp else dockLift)
-                )
-            }
         }
 
         // kilatan saat jepret
@@ -790,9 +785,26 @@ private fun CameraScreenContent(engine: CameraEngine) {
             )
         }
 
+        // dial zoom: di luar kotak preview supaya piringannya selalu memanjang sampai tepi bawah layar
+        // (foto 4:3, foto 16:9, dan video), dengan posisi dan tampilan yang sama
+        if (showDial) {
+            // saat merekam, rentang zoom dibatasi seperti di changeZoom (kamera tidak boleh ditukar)
+            val dialLo = if (engine.recording && engine.zoom >= 0.995f) maxOf(engine.zoomMin, 1f) else engine.zoomMin
+            val dialHi = if (engine.recording && engine.zoom < 0.995f) minOf(engine.zoomMax, 0.995f) else engine.zoomMax
+            ZoomDial(
+                zoom = zoomTarget,
+                zoomMin = dialLo,
+                zoomMax = dialHi,
+                onZoom = { zoomJob[0]?.cancel(); zoomTarget = it },
+                fillBelow = 248.dp + dockLift,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 0.dp)
+            )
+        }
+
         // area hitam di belakang baris bawah (galeri / mode / flip) saat rasio 16:9
+        // (disembunyikan selama dial zoom tampil, supaya piringan dial tidak terpotong)
         AnimatedVisibility(
-            visible = (fullVideo && !engine.recording) || (!video && engine.aspect169),
+            visible = ((fullVideo && !engine.recording) || (!video && engine.aspect169)) && !showDial,
             modifier = Modifier.align(Alignment.BottomCenter),
             enter = fadeIn(tween(250)), exit = fadeOut(tween(250))
         ) {
@@ -1051,7 +1063,7 @@ private fun ZoomBar(engine: CameraEngine, onPreset: (Float) -> Unit, onLongPress
     val low = engine.zoomMin.takeIf { it < 0.95f && abs(it - 0.5f) > 0.02f }
     val ctx = LocalContext.current
     // 0,5 selalu tampil di kamera belakang; kalau ponsel tidak mengizinkan ultra-wide, tombolnya redup
-    val presets = (listOfNotNull(low) + listOf(0.5f, 1f, 2f, 5f))
+    val presets = (listOfNotNull(low) + listOf(0.5f, 1f, 2f, 3f, 5f))
         .filter { (it >= engine.zoomMin - 0.01f || (it == 0.5f && !engine.front)) && it <= engine.zoomMax + 0.01f }
     if (presets.size < 2) return
     val activeIdx = presets.indexOfLast { it <= engine.zoom + 0.02f && it >= engine.zoomMin - 0.01f }.coerceAtLeast(0)
@@ -1392,6 +1404,12 @@ private fun SettingsPanel(
         {
             Tile("GRID", engine.grid, true, { engine.grid = !engine.grid }) { tint ->
                 GridIcon(tint, 28.dp)
+            }
+        },
+        {
+            // ketuk berulang: spiral Fibonacci (golden spiral) 4 arah putar, lalu mati
+            Tile("FIBONACCI", engine.fibo > 0, true, { engine.fibo = (engine.fibo + 1) % 5 }) { tint ->
+                FiboIcon(tint, 28.dp)
             }
         },
         {
@@ -1900,4 +1918,80 @@ private fun WatermarkPanel(engine: CameraEngine, onClose: () -> Unit) {
         SmallChip("RESET", false, true) { engine.resetWm() }
         Spacer(Modifier.height(4.dp))
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+//  Fibonacci / golden spiral
+// ---------------------------------------------------------------------------------------------
+
+private const val PHI_INV = 0.618034f
+
+/** Panduan komposisi spiral Fibonacci. mode 1..4 = empat arah putar spiral. */
+@Composable
+private fun FibonacciOverlay(mode: Int, modifier: Modifier = Modifier) {
+    Canvas(modifier.fillMaxSize()) {
+        drawFibonacci(
+            mode, strokeW = 2.dp.toPx(), lineW = 1.dp.toPx(),
+            main = Color.White.copy(alpha = 0.9f), faint = Color.White.copy(alpha = 0.35f)
+        )
+    }
+}
+
+@Composable
+private fun FiboIcon(tint: Color, size: androidx.compose.ui.unit.Dp) {
+    Canvas(Modifier.size(size)) {
+        drawFibonacci(4, strokeW = 1.8.dp.toPx(), lineW = 1.dp.toPx(), main = tint, faint = tint.copy(alpha = 0.4f), squares = 4)
+    }
+}
+
+/**
+ * Gambar spiral emas di dalam persegi panjang rasio emas (φ : 1) yang diregangkan memenuhi area.
+ * Persegi dipotong berturut-turut (sisi 1, 0,618, 0,382, ...) dan di tiap persegi ditarik seperempat lingkaran.
+ */
+private fun DrawScope.drawFibonacci(
+    mode: Int, strokeW: Float, lineW: Float, main: Color, faint: Color, squares: Int = 9
+) {
+    val w = size.width
+    val h = size.height
+    val phi = 1f / PHI_INV
+    val rot = intArrayOf(1, 2, 3, 0)[(mode - 1).coerceIn(0, 3)]   // jumlah putaran 90 derajat (searah jarum jam)
+    fun map(x: Float, y: Float): Offset {
+        var nx = x / phi
+        var ny = y
+        repeat(rot) { val t = nx; nx = 1f - ny; ny = t }
+        return Offset(nx * w, ny * h)
+    }
+
+    var px = 0f; var py = 1f           // titik masuk persegi
+    var dx = 0f; var dy = -1f          // arah jalan (layar: sumbu y ke bawah)
+    var s = 1f
+    val spiral = Path()
+    var first = true
+    for (k in 0 until squares) {
+        val rx = -dy                   // sisi kanan dari arah jalan
+        val ry = dx
+        val cx = px + rx * s           // pusat lingkaran
+        val cy = py + ry * s
+        val ex = px + (dx + rx) * s    // titik keluar (sudut berseberangan)
+        val ey = py + (dy + ry) * s
+
+        // garis batas persegi
+        val a = map(minOf(px, ex), minOf(py, ey))
+        val b = map(maxOf(px, ex), maxOf(py, ey))
+        drawRect(
+            faint, topLeft = Offset(minOf(a.x, b.x), minOf(a.y, b.y)),
+            size = androidx.compose.ui.geometry.Size(abs(a.x - b.x), abs(a.y - b.y)), style = Stroke(lineW)
+        )
+
+        // seperempat lingkaran searah jarum jam
+        val a0 = atan2(py - cy, px - cx)
+        for (i in 0..16) {
+            val ang = a0 + (PI.toFloat() / 2f) * i / 16f
+            val pt = map(cx + cos(ang) * s, cy + sin(ang) * s)
+            if (first) { spiral.moveTo(pt.x, pt.y); first = false } else spiral.lineTo(pt.x, pt.y)
+        }
+        px = ex; py = ey; dx = rx; dy = ry; s *= PHI_INV
+    }
+    drawPath(spiral, main, style = Stroke(strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round))
 }
