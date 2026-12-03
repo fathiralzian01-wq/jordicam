@@ -1287,7 +1287,7 @@ class CameraEngine(private val context: Context) {
         )
 
         // deteksi wajah supaya subjek blur mengikuti wajah secara otomatis
-        if (depth && !video && !still) {
+        if (!still) {
             val fm = c?.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES) ?: IntArray(0)
             val want = when {
                 CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE in fm -> CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE
