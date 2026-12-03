@@ -1316,6 +1316,13 @@ class CameraEngine(private val context: Context) {
         }
 
         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, camZoom())
+        // koreksi distorsi lensa (garis lengkung di tepi gambar, terutama lensa lebar); hanya kalau perangkat mendukung
+        val dcModes = c?.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: IntArray(0)
+        val dcWant = if (still) CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY else CaptureRequest.DISTORTION_CORRECTION_MODE_FAST
+        when {
+            dcWant in dcModes -> b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, dcWant)
+            CaptureRequest.DISTORTION_CORRECTION_MODE_FAST in dcModes -> b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_FAST)
+        }
         b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (ev + baseBias(video)).coerceIn(evMin, evMax))
         effects.getOrNull(styleIdx)?.let { b.set(CaptureRequest.CONTROL_EFFECT_MODE, it) }
         if (night && nightOk && !video && !proActive) {
