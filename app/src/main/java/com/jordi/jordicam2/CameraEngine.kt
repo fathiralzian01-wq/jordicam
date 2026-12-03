@@ -969,9 +969,9 @@ class CameraEngine(private val context: Context) {
         aeRanges.firstOrNull { it.lower == f && it.upper == f }
             ?: aeRanges.filter { it.upper == f }.minByOrNull { it.lower }
 
-    /** Rentang fps selebar mungkin (min 15) supaya exposure bisa lebih lama di tempat gelap. */
+    /** Rentang fps selebar mungkin (min 10) supaya exposure bisa lebih lama di tempat gelap. */
     private fun lowLightRange(f: Int): Range<Int>? =
-        aeRanges.filter { it.upper == f && it.lower >= (if (front) 8 else 15) }.minByOrNull { it.lower } ?: fpsRange(f)
+        aeRanges.filter { it.upper == f && it.lower >= (if (front) 8 else 10) }.minByOrNull { it.lower } ?: fpsRange(f)
 
     /** Live Photo: minimal 24 fps supaya gerakannya mulus (tidak patah-patah). */
     private fun liveRange(): Range<Int>? =
@@ -1141,8 +1141,12 @@ class CameraEngine(private val context: Context) {
     }
 
     /** Kamera depan diberi bias +0,67 EV (tidak tampil di UI) karena sensornya kecil dan cenderung gelap. */
-    private fun baseBias(video: Boolean): Int =
-        if (front && evStep > 0f) ((if (video) 1.33f else 0.67f) / evStep).roundToInt() else 0
+    private fun baseBias(video: Boolean): Int = when {
+        evStep <= 0f -> 0
+        front -> ((if (video) 1.33f else 0.67f) / evStep).roundToInt()
+        video -> (0.67f / evStep).roundToInt()      // video kamera belakang: +0,67 EV supaya tidak segelap foto
+        else -> 0
+    }
 
     private fun applyCommon(b: CaptureRequest.Builder, video: Boolean, still: Boolean = false) {
         val c = chars
