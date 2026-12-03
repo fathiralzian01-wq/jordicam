@@ -49,6 +49,8 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.properties.ReadWriteProperty
+import kotlin.reflect.KProperty
 import kotlin.math.roundToInt
 
 enum class CamMode { VIDEO, PHOTO }
@@ -106,6 +108,45 @@ class CameraEngine(private val context: Context) {
     private var cineJobs = 0
     private val prefs = context.getSharedPreferences("jordicam", Context.MODE_PRIVATE)
 
+    // ---------- Pengaturan yang disimpan permanen (tetap ada setelah aplikasi ditutup) ----------
+    private inner class PBool(private val key: String, def: Boolean) : ReadWriteProperty<Any?, Boolean> {
+        private var state by mutableStateOf(prefs.getBoolean(key, def))
+        override fun getValue(thisRef: Any?, property: KProperty<*>): Boolean = state
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: Boolean) {
+            state = value
+            prefs.edit().putBoolean(key, value).apply()
+        }
+    }
+
+    private inner class PInt(private val key: String, def: Int) : ReadWriteProperty<Any?, Int> {
+        private var state by mutableStateOf(prefs.getInt(key, def))
+        override fun getValue(thisRef: Any?, property: KProperty<*>): Int = state
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: Int) {
+            state = value
+            prefs.edit().putInt(key, value).apply()
+        }
+    }
+
+    private inner class PFloat(private val key: String, def: Float) : ReadWriteProperty<Any?, Float> {
+        private var state by mutableStateOf(prefs.getFloat(key, def))
+        override fun getValue(thisRef: Any?, property: KProperty<*>): Float = state
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: Float) {
+            state = value
+            prefs.edit().putFloat(key, value).apply()
+        }
+    }
+
+    private inner class PEnum<T : Enum<T>>(
+        private val key: String, def: T, private val values: Array<T>
+    ) : ReadWriteProperty<Any?, T> {
+        private var state by mutableStateOf(values.firstOrNull { it.name == prefs.getString(key, def.name) } ?: def)
+        override fun getValue(thisRef: Any?, property: KProperty<*>): T = state
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: T) {
+            state = value
+            prefs.edit().putString(key, value.name).apply()
+        }
+    }
+
     // ---------- State untuk UI (baca saja dari UI) ----------
     var mode by mutableStateOf(CamMode.PHOTO)
     var front by mutableStateOf(false)
@@ -130,38 +171,38 @@ class CameraEngine(private val context: Context) {
     var lastMime: String = "image/jpeg"
 
     // pengaturan foto (nilai default = tidak kuning di UI)
-    var live by mutableStateOf(false)
-    var timer by mutableStateOf(0)
-    var aspect169 by mutableStateOf(false)
+    var live by PBool("live", false)
+    var timer by PInt("timer", 0)
+    var aspect169 by PBool("aspect169", false)
     var ev by mutableStateOf(0)
     var evMin by mutableStateOf(0)
     var evMax by mutableStateOf(0)
     var evStep by mutableStateOf(0f)
     var effects by mutableStateOf(listOf(CaptureRequest.CONTROL_EFFECT_MODE_OFF))
     var styleIdx by mutableStateOf(0)
-    var night by mutableStateOf(false)
+    var night by PBool("night", false)
     var nightOk by mutableStateOf(false)
-    var heic by mutableStateOf(false)
+    var heic by PBool("heic", false)
     var heicOk by mutableStateOf(false)
     var canFocus by mutableStateOf(false)
     var debugOn by mutableStateOf(false)
     var debugInfo by mutableStateOf("")
 
     // blur latar (portrait)
-    var depth by mutableStateOf(false)
-    var depthBlur by mutableStateOf(0.7f)
-    var depthArea by mutableStateOf(0.5f)
+    var depth by mutableStateOf(false)   // tidak disimpan: mengikuti mode (POTRET menyalakan, mode lain mematikan)
+    var depthBlur by PFloat("depth_blur", 0.7f)
+    var depthArea by PFloat("depth_area", 0.5f)
     var subjectU by mutableStateOf(0.5f)
     var subjectV by mutableStateOf(0.45f)
     @Volatile private var manualSubjectMs = 0L
 
     // alat bantu layar & fitur foto tambahan
-    var grid by mutableStateOf(false)
-    var level by mutableStateOf(false)
-    var histo by mutableStateOf(false)
-    var watermark by mutableStateOf(false)
-    var hdr by mutableStateOf(false)
-    var stab by mutableStateOf(false)
+    var grid by PBool("grid", false)
+    var level by PBool("level", false)
+    var histo by PBool("histo", false)
+    var watermark by PBool("watermark", false)
+    var hdr by PBool("hdr", false)
+    var stab by PBool("stab", false)
 
     // Pro manual
     var pro by mutableStateOf(false)
@@ -182,8 +223,8 @@ class CameraEngine(private val context: Context) {
     var vkind by mutableStateOf(VideoKind.NORMAL)
     var slomoOptions by mutableStateOf<List<Int>>(emptyList())
     var slomoFps by mutableStateOf(120)
-    var lapseSpeed by mutableStateOf(10)
-    var vratio by mutableStateOf(VideoRatio.R169)
+    var lapseSpeed by PInt("lapse_speed", 10)
+    var vratio by PEnum("vratio", VideoRatio.R169, VideoRatio.values())
     val vratioEff: VideoRatio get() = if (vkind == VideoKind.SLOMO) VideoRatio.R169 else vratio
 
     // kamera ultra-wide untuk zoom 0,5x (hanya kalau ponsel mengizinkan aplikasi membukanya)
