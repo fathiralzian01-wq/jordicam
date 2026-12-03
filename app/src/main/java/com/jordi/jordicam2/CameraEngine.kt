@@ -235,6 +235,39 @@ class CameraEngine(private val context: Context) {
     private var cameraId = ""
     private var focusRegion: MeteringRectangle? = null
     private var focusToken = 0
+    /** true = fokus (dan exposure) sedang dikunci oleh pengguna (tekan lama) atau oleh mode Sinematik. */
+    var focusLocked by mutableStateOf(false)
+    @Volatile private var aeLockOn = false
+    @Volatile private var aeHold = true
+
+    /** Bersihkan titik fokus / kunci supaya tidak terbawa ke mode lain (penyebab foto jadi gelap setelah dari video). */
+    private fun resetFocusState() {
+        focusToken++
+        focusRegion = null
+        focusLocked = false
+        aeLockOn = false
+        aeHold = true
+    }
+
+    /** Lepas kunci fokus & exposure, kembali ke autofokus kontinu. */
+    fun unlockFocus() {
+        handler.post {
+            resetFocusState()
+            try {
+                val dev = device
+                val ps = previewSurface
+                val s = session
+                if (dev != null && ps != null && s != null && s !is CameraConstrainedHighSpeedCaptureSession) {
+                    val cb = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                    cb.addTarget(ps)
+                    applyCommon(cb, mode == CamMode.VIDEO)
+                    cb.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                    s.capture(cb.build(), null, handler)
+                }
+            } catch (_: Exception) {}
+            requestRepeat()
+        }
+    }
     private var lastDebugMs = 0L
     @Volatile private var lastAeState = -1
     @Volatile private var torchOn = false
@@ -298,7 +331,7 @@ class CameraEngine(private val context: Context) {
         if (recording || m == mode) return
         mode = m
         if (m == CamMode.VIDEO && flash == FlashMode.AUTO) flash = FlashMode.OFF
-        handler.post { startSession() }
+        handler.post { resetFocusState(); startSession() }
     }
 
     fun flip() {
@@ -464,7 +497,7 @@ class CameraEngine(private val context: Context) {
     /**
      * Fokus + exposure di titik yang disentuh. (u, v) = posisi 0..1 pada gambar yang terlihat (tegak).
      */
-    fun focusAt(u: Float, v: Float) {
+    fun focusAt(u: Float, v: Float, lock: Boolean = false) {
         handler.post {
             val c = chars ?: return@post
             val dev = device ?: return@post
@@ -494,8 +527,13 @@ class CameraEngine(private val context: Context) {
             )
             focusRegion = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX - 1)
             val token = ++focusToken
+            val video = mode == CamMode.VIDEO
+            // Sinematik: tap langsung mengunci fokus; mode lain: kunci hanya lewat tekan lama
+            val keep = lock || (video && vkind == VideoKind.CINEMATIC)
+            focusLocked = keep
+            aeLockOn = false
+            aeHold = true
             try {
-                val video = mode == CamMode.VIDEO
                 val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                 b.addTarget(ps)
                 applyCommon(b, video)
@@ -504,7 +542,7 @@ class CameraEngine(private val context: Context) {
                 startRepeating()
                 // setelah fokus terkunci sebentar, kembali ke auto fokus kontinu
                 handler.postDelayed({
-                    if (focusToken == token && !(video && vkind == VideoKind.CINEMATIC)) {
+                    if (focusToken == token && !keep) {
                         try {
                             val cb = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                             cb.addTarget(ps)
@@ -516,8 +554,18 @@ class CameraEngine(private val context: Context) {
                 }, 2000)
                 // area fokus dilepas otomatis setelah 6 detik
                 handler.postDelayed({
-                    if (focusToken == token && !(video && vkind == VideoKind.CINEMATIC)) { focusRegion = null; requestRepeat() }
+                    if (focusToken == token && !keep) { focusRegion = null; requestRepeat() }
                 }, 6000)
+                if (keep) {
+                    // kunci manual: exposure dikunci setelah AE sempat menyesuaikan ke titik itu;
+                    // Sinematik: area exposure dilepas supaya terang-gelap tetap mengikuti adegan, fokus tetap terkunci
+                    handler.postDelayed({
+                        if (focusToken == token) {
+                            if (lock) aeLockOn = true else aeHold = false
+                            requestRepeat()
+                        }
+                    }, if (lock) 800L else 2000L)
+                }
             } catch (e: Exception) {
                 Log.e(tag, "focusAt", e)
             }
@@ -723,7 +771,7 @@ class CameraEngine(private val context: Context) {
         chars = c
         sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         cameraId = id
-        focusRegion = null
+        resetFocusState()
         canFocus = (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0 ||
             (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0
         hasFlash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
@@ -1020,6 +1068,7 @@ class CameraEngine(private val context: Context) {
         } catch (_: Exception) { null } else null
         val map = physMap ?: c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
         closeSession()
+        resetFocusState()
         val myGen = gen
 
         val pSize: Size
@@ -1162,7 +1211,10 @@ class CameraEngine(private val context: Context) {
         // titik fokus & exposure dari tap
         focusRegion?.let { r ->
             if ((c?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(r))
-            if ((c?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(r))
+            if (aeHold && (c?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(r))
+        }
+        if (aeLockOn && c?.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
+            b.set(CaptureRequest.CONTROL_AE_LOCK, true)
         }
 
         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, camZoom())
@@ -1254,7 +1306,7 @@ class CameraEngine(private val context: Context) {
             applyCommon(b, video)
             val range = when {
                 video && vkind == VideoKind.CINEMATIC -> cineRange() ?: lowLightRange(30)
-                video -> lowLightRange(fps)
+                video -> if (fps == 30) (previewRange() ?: lowLightRange(fps)) else lowLightRange(fps)
                 liveRec != null -> liveRange()
                 else -> previewRange()
             }
