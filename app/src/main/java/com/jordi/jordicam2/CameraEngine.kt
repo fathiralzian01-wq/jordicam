@@ -77,8 +77,8 @@ enum class Res(val label: String, val w: Int, val h: Int, val mbps: Int) {
     UHD("4K", 3840, 2160, 50)
 }
 
-private const val LIVE_PRE_US = 2_000_000L   // 2 detik sebelum jepret
-private const val LIVE_POST_MS = 2000L        // 2 detik sesudah jepret
+private const val LIVE_PRE_US = 1_500_000L   // 1,5 detik sebelum jepret (seperti iPhone)
+private const val LIVE_POST_MS = 1500L        // 1,5 detik sesudah jepret
 
 /** Satu jepretan Live Photo yang menunggu foto + klip videonya selesai. */
 private class LiveJob {
@@ -833,13 +833,10 @@ class CameraEngine(private val context: Context) {
                 synchronized(jobs) { jobs.add(job) }
                 s.capture(b.build(), null, handler)
                 handler.postDelayed({ finishLive(rec, job, shutterUs) }, LIVE_POST_MS + 250)
-                // senter mati 1 detik setelah jepret, jadi kedip flash (nyala lalu mati) ikut terekam di klip
+                // flash: satu kali nyala. Senter sudah menyala 450 ms sebelum jepret (foto utama terang),
+                // mati 700 ms sesudahnya, jadi kilatnya ikut terekam di dalam klip Live (1,5 detik sesudah jepret)
                 if (torch) {
-                    // kedipan 1 (utama): senter sudah menyala sejak sebelum jepret, mati 700 ms sesudahnya
                     handler.postDelayed({ if (torchOn) { torchOn = false; startRepeating() } }, 700)
-                    // kedipan 2 (cepat): nyala 200 ms lalu mati, semuanya masih di dalam klip Live (2 detik setelah jepret)
-                    handler.postDelayed({ torchOn = true; startRepeating() }, 900)
-                    handler.postDelayed({ torchOn = false; startRepeating() }, 1100)
                 }
             } else {
                 s.capture(b.build(), null, handler)
