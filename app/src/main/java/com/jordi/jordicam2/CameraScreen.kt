@@ -281,6 +281,29 @@ private fun depthEffect(tv: TextureView, e: CameraEngine, mask: Bitmap?): Render
 }
 
 /** Efek preview: blur latar (Android 13+) digabung dengan filter iPhone (Android 12+, hanya mode foto). */
+/** Topeng bokeh dari satu objek terpilih: alpha 255 = latar (diburamkan), 0 = objek (tajam). */
+private fun pickMaskBitmap(box: TrackBox): Bitmap? {
+    val m = box.mask ?: return null
+    val w = box.mw
+    val h = box.mh
+    if (w <= 0 || h <= 0 || m.size < w * h) return null
+    return try {
+        val px = IntArray(w * h)
+        for (i in px.indices) {
+            val a = ((1f - m[i]) * 255f).roundToInt().coerceIn(0, 255)
+            px[i] = (a shl 16) or (a shl 8) or a
+        }
+        Bokeh.boxBlur(px, w, h, 2)                       // haluskan tepi
+        for (i in px.indices) px[i] = (px[i] and 0xFF) shl 24
+        val bmp = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+        val big = Bitmap.createScaledBitmap(bmp, 512, (512f * h / w).roundToInt().coerceAtLeast(1), true)
+        if (big !== bmp) bmp.recycle()
+        big
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 private fun syncDepth(tv: TextureView, e: CameraEngine, mask: Bitmap?) {
     if (Build.VERSION.SDK_INT < 31) return
     try {
@@ -327,6 +350,7 @@ private fun CameraScreenContent(engine: CameraEngine) {
     val focusJob = remember { arrayOfNulls<Job>(1) }
     val lastTapMs = remember { longArrayOf(0L) }
     val trackTarget = remember { mutableStateOf<Offset?>(null) }
+    val trackMaskMs = remember { longArrayOf(0L) }   // kapan topeng objek (dari pelacakan) terakhir diperbarui
     var focusPos by remember { mutableStateOf<Offset?>(null) }
     val focusScale = remember { Animatable(1.5f) }
     var previewMask by remember { mutableStateOf<Bitmap?>(null) }
@@ -412,7 +436,9 @@ private fun CameraScreenContent(engine: CameraEngine) {
         try {
             while (true) {
                 val tv = textureHolder[0]
-                if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                // topeng dari objek yang dipilih (pelacakan) lebih diutamakan daripada deteksi orang
+                val trackFresh = SystemClock.elapsedRealtime() - trackMaskMs[0] < 1500L
+                if (!trackFresh && tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
                     val bw = 256
                     val bh = (bw * tv.height / tv.width.toFloat()).roundToInt().coerceAtLeast(1)
                     val frame = tv.getBitmap(bw, bh)
@@ -460,6 +486,19 @@ private fun CameraScreenContent(engine: CameraEngine) {
                             lost = 0
                             trackTarget.value = Offset(box.cx, box.cy)
                             focusPos = Offset(box.cx * tv.width, box.cy * tv.height)   // kotak fokus ikut objek
+                            if (engine.depth && box.mask != null) {
+                                // bokeh: hanya objek yang dipilih yang tajam (bentuk utuh), sama dengan hasil foto
+                                pickMaskBitmap(box)?.let { previewMask = it; trackMaskMs[0] = SystemClock.elapsedRealtime() }
+                                val cA = engine.previewH.toFloat() / engine.previewW.toFloat()
+                                val vA = tv.width.toFloat() / tv.height
+                                var ssx = 1f
+                                var ssy = 1f
+                                if (vA > cA) ssy = vA / cA else ssx = cA / vA
+                                engine.setSubject(
+                                    ((box.cx - 0.5f) / ssx + 0.5f).coerceIn(0f, 1f),
+                                    ((box.cy - 0.5f) / ssy + 0.5f).coerceIn(0f, 1f)
+                                )
+                            }
                             val prev = sent
                             val moved = prev == null ||
                                 abs(box.left - prev.left) > 0.03f || abs(box.top - prev.top) > 0.03f ||
