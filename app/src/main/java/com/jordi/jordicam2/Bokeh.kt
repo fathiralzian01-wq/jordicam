@@ -70,7 +70,7 @@ object Bokeh {
         val small = Bitmap.createScaledBitmap(base, sw, sh, true)
         val px = IntArray(sw * sh)
         small.getPixels(px, 0, sw, 0, 0, sw, sh)
-        val fg = foreground(small, sw, sh)      // 1 = objek/orang, 0 = latar; null kalau tidak ada
+        val fg = foreground(small, sw, sh, p.u, p.v)      // 1 = objek/orang, 0 = latar; null kalau tidak ada
         if (small !== base) small.recycle()
 
         val r = maxOf(1, (p.blur * 0.03f * sw).roundToInt())
@@ -135,9 +135,11 @@ object Bokeh {
     }
 
     /** Peta objek (0..1) seukuran sw x sh. Coba objek umum dulu, lalu orang, kalau gagal null. */
-    private fun foreground(src: Bitmap, sw: Int, sh: Int): FloatArray? {
+    private fun foreground(src: Bitmap, sw: Int, sh: Int, u: Float, v: Float): FloatArray? {
         val conf = subjectConf(src, sw, sh) ?: selfieConf(src, sw, sh) ?: return null
-        return refine(conf, sw, sh)
+        // gaya iPhone: hanya objek yang dipilih (diketuk) yang tajam; kalau titiknya jauh dari objek mana pun, semua objek dipakai
+        val pick = SubjectPick.component(conf, sw, sh, u, v, 0.01f, 0.97f)
+        return refine(pick?.mask ?: conf, sw, sh)
     }
 
     private fun coverageOk(c: FloatArray): Boolean {
