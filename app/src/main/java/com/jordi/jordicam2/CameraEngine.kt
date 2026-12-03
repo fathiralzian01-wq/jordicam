@@ -198,6 +198,7 @@ class CameraEngine(private val context: Context) {
 
     // alat bantu layar & fitur foto tambahan
     var grid by PBool("grid", false)
+    var fibo by PInt("fibo", 0)   // 0 = mati, 1..4 = arah putar spiral Fibonacci
     var level by PBool("level", false)
     var histo by PBool("histo", false)
     var watermark by PBool("watermark", false)
