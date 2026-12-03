@@ -638,6 +638,15 @@ private fun CameraScreenContent(engine: CameraEngine) {
             )
         }
 
+        if (engine.cineBusy) {
+            Text(
+                "Memproses bokeh… " + (if (engine.cineProgress >= 0) engine.cineProgress.toString() + "%" else "") + "  (jangan tutup app)",
+                color = Yellow, fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding()
+                    .padding(top = 64.dp).background(Color.Black.copy(alpha = 0.6f)).padding(horizontal = 10.dp, vertical = 5.dp)
+            )
+        }
+
         if (engine.debugOn) {
             Text(
                 engine.debugInfo, color = Yellow, fontSize = 11.sp,
