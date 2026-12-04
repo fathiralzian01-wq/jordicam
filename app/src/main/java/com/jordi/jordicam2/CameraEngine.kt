@@ -187,6 +187,8 @@ class CameraEngine(private val context: Context) {
     var canFocus by mutableStateOf(false)
     var debugOn by mutableStateOf(false)
     var debugInfo by mutableStateOf("")
+    /** Ringkasan ukuran stream session terakhir (tampil di info debug). */
+    @Volatile private var sessionInfo = ""
 
     // blur latar (portrait)
     var depth by mutableStateOf(false)   // tidak disimpan: mengikuti mode (POTRET menyalakan, mode lain mematikan)
@@ -348,7 +350,7 @@ class CameraEngine(private val context: Context) {
             val af = result.get(CaptureResult.CONTROL_AF_STATE)
             val fr = result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)
             val shutter = if (exp != null && exp > 0) "1/${(1e9 / exp).roundToInt()}" else "?"
-            debugInfo = "cam $cameraId  ISO $iso  $shutter  AE=$ae AF=$af  fps=$fr\n$camReport"
+            debugInfo = "cam $cameraId  ISO $iso  $shutter  AE=$ae AF=$af  fps=$fr\n$sessionInfo\n$camReport"
         }
     }
 
@@ -400,6 +402,16 @@ class CameraEngine(private val context: Context) {
 
     /** Zoom yang dikirim ke kamera. Kamera ultra-wide: tampilan 0,5x = rasio 1x di kamera itu. */
     private fun camZoom(): Float = (if (ultraActive) zoom * 2f else zoom).coerceIn(camZoomMin, camZoomMax)
+
+    /**
+     * Dipanggil setelah animasi ganti mode / rasio selesai. Membangun ulang session SEKALI supaya stream preview
+     * dikonfigurasi saat ukuran layout sudah stabil (mengatasi preview gepeng/"penyok" setelah pindah video <-> foto).
+     */
+    fun settleSession() {
+        handler.post {
+            if (!recording && device != null && texture != null && session != null) startSession()
+        }
+    }
 
     fun changeZoom(z: Float) {
         if (ultraOk && !front) {
@@ -1216,6 +1228,9 @@ class CameraEngine(private val context: Context) {
 
         st.setDefaultBufferSize(pSize.width, pSize.height)
         previewW = pSize.width; previewH = pSize.height
+        sessionInfo = "mode=$mode  preview ${pSize.width}x${pSize.height}  " +
+            (if (mode == CamMode.PHOTO) "foto ${imageReader?.width}x${imageReader?.height}" + (if (liveRec != null) "  live" else "") + (if (aspect169) "  16:9" else "  4:3") else "video") +
+            "  front=$front"
         val ps = Surface(st)
         previewSurface = ps
         if (hs != null) { startHighSpeedSession(dev, ps, recorder!!.surface, myGen); return }
