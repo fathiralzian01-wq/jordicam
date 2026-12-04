@@ -2,7 +2,10 @@ package com.jordi.jordicam2
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.media.ExifInterface
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -307,5 +310,23 @@ object Hdr {
         }
     } catch (_: Throwable) {
         0
+    }
+}
+
+/**
+ * Watermark teks sederhana. Dulunya satu file dengan Hdr lama dan masih dipanggil dari Bokeh.kt dan Denoise.kt.
+ * Sekarang watermark digambar oleh PostFx (wmText() = null), jadi fungsi ini praktis tidak terpakai;
+ * dipertahankan supaya kedua file itu tetap bisa dikompilasi.
+ */
+object Watermark {
+    fun draw(bmp: Bitmap, text: String) {
+        if (!bmp.isMutable || text.isBlank()) return
+        val size = bmp.width * 0.028f
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = size
+            setShadowLayer(size * 0.15f, 0f, 0f, Color.BLACK)
+        }
+        Canvas(bmp).drawText(text, size, bmp.height - size, p)
     }
 }
