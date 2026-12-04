@@ -474,6 +474,15 @@ private fun CameraScreenContent(engine: CameraEngine) {
         }
     }
 
+    // setelah ganti mode / rasio, ukuran tampilan baru stabil beberapa saat kemudian (animasi layout):
+    // hitung ulang skala preview beberapa kali supaya gambar tidak gepeng / penyok
+    LaunchedEffect(engine.mode, engine.vkind, engine.aspect169, engine.vratio, engine.previewW, engine.previewH, engine.front) {
+        for (d in longArrayOf(120L, 230L, 450L, 700L)) {
+            delay(d)
+            textureHolder[0]?.let { applyTransform(it, engine.previewW, engine.previewH, engine.front) }
+        }
+    }
+
     // fokus mengikuti objek: cari objek di titik yang diketuk, lalu gerakkan area fokus mengikuti seluruh bentuknya
     LaunchedEffect(engine.trackOn) {
         if (!engine.trackOn) return@LaunchedEffect
@@ -546,6 +555,14 @@ private fun CameraScreenContent(engine: CameraEngine) {
         }
     }
 
+    // setelah pindah video <-> foto (atau ganti rasio): tunggu animasi layout selesai, lalu konfigurasi ulang stream sekali
+    val settleFirst = remember { booleanArrayOf(true) }
+    LaunchedEffect(video, engine.aspect169) {
+        if (settleFirst[0]) { settleFirst[0] = false; return@LaunchedEffect }
+        delay(520)
+        engine.settleSession()
+    }
+
     // tombol preset: animasi lambat di awal dan akhir, durasi mengikuti jarak zoom
     fun zoomTo(target: Float) {
         zoomJob[0]?.cancel()
@@ -583,7 +600,13 @@ private fun CameraScreenContent(engine: CameraEngine) {
                     textureHolder[0] = this
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) = engine.setTexture(st)
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                // TextureView bisa mengubah ukuran buffer default mengikuti ukuran tampilan saat layout berubah
+                                // (misalnya video <-> foto); kembalikan ke ukuran preview yang dipilih supaya tidak gepeng
+                                if (engine.previewW > 0 && engine.previewH > 0) {
+                                    try { st.setDefaultBufferSize(engine.previewW, engine.previewH) } catch (_: Exception) {}
+                                }
+                            }
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                 engine.setTexture(null); return true
                             }
